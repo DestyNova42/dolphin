@@ -1568,6 +1568,9 @@ bool ApplyStandardGamepadProfile(int port, const std::string& forced_device)
 
 namespace
 {
+// Dolphin's own settings for the game being edited (Sys/GameSettings), read-only
+std::shared_ptr<Config::Layer> s_game_defaults;
+
 template <typename T>
 Item GameChoice(const std::shared_ptr<Config::Layer>& layer, const QString& label,
                 const QString& help, const Config::Info<T>& info,
@@ -1599,10 +1602,19 @@ Item GameChoice(const std::shared_ptr<Config::Layer>& layer, const QString& labe
     }
     return 0;
   };
-  item.value = [layer, p, name_of, index] {
+  const auto defaults = s_game_defaults;
+  item.value = [layer, p, name_of, index, defaults] {
     const int i = index();
     if (i < 0)
+    {
+      // not set by the player: Dolphin's setting for this game, else the global one
+      if (defaults)
+      {
+        if (const std::optional<T> v = defaults->Get<T>(p->GetLocation()))
+          return Tr("Jeu (%1)").arg(name_of(*v));
+      }
       return Tr("Global (%1)").arg(name_of(Config::Get(*p)));
+    }
     return name_of(*layer->Get<T>(p->GetLocation()));
   };
   item.change = [layer, p, opts, index](int dir) {
@@ -1626,8 +1638,10 @@ Item GameBool(const std::shared_ptr<Config::Layer>& layer, const QString& label,
 }  // namespace
 
 std::vector<BigPictureSettingCategory>
-BuildBigPictureGameSettings(const std::shared_ptr<Config::Layer>& layer)
+BuildBigPictureGameSettings(const std::shared_ptr<Config::Layer>& layer,
+                            const std::shared_ptr<Config::Layer>& game_defaults)
 {
+  s_game_defaults = game_defaults;
   std::vector<BigPictureSettingCategory> cats;
   {
     BigPictureSettingCategory c{Tr("Graphismes"), {}};
@@ -1694,8 +1708,14 @@ BuildBigPictureGameSettings(const std::shared_ptr<Config::Layer>& layer)
                                Config::GFX_HACK_EFB_ACCESS_ENABLE, true));
     c.items.push_back(GameBool(layer, Tr("Ignorer les changements de format"), {},
                                Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES, true));
-    c.items.push_back(GameBool(layer, Tr("Copies EFB vers texture uniquement"), {},
+    c.items.push_back(GameBool(layer, Tr("Copies EFB vers texture uniquement"),
+                               Tr("Désactivé : les copies d'image vont aussi en mémoire, pour les "
+                                  "jeux qui les relisent (fonds d'écran de menus, effets)."),
                                Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM));
+    c.items.push_back(GameBool(layer, Tr("Copies EFB différées vers la RAM"),
+                               Tr("Désactivé : les copies sont écrites en mémoire tout de suite. "
+                                  "Plus lent, mais corrige des fonds noirs."),
+                               Config::GFX_HACK_DEFER_EFB_COPIES));
     c.items.push_back(GameBool(layer, Tr("Copies XFB vers texture uniquement"), {},
                                Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM));
     c.items.push_back(GameBool(layer, Tr("Mode XFB immédiat"), {}, Config::GFX_HACK_IMMEDIATE_XFB));
@@ -1705,6 +1725,69 @@ BuildBigPictureGameSettings(const std::shared_ptr<Config::Layer>& layer)
                                Config::GFX_HACK_VERTEX_ROUNDING));
     c.items.push_back(GameBool(layer, Tr("Boîte englobante (bounding box)"), {},
                                Config::GFX_HACK_BBOX_ENABLE));
+    cats.push_back(std::move(c));
+  }
+  {
+    // What the game's .ini files hold: the player's own lines (A removes one) and
+    // Dolphin's lines for this game (read-only).
+    BigPictureSettingCategory c{Tr("Fichier .ini"), {}};
+    const auto line_name = [](const Config::Location& loc) {
+      return QStringLiteral("%1 · %2 · %3")
+          .arg(QString::fromStdString(Config::GetSystemName(loc.system)),
+               QString::fromStdString(loc.section), QString::fromStdString(loc.key));
+    };
+    {
+      Item all;
+      all.label = Tr("Effacer tous mes réglages de ce jeu");
+      all.help = Tr("Le jeu reprend les réglages de Dolphin pour lui et les réglages globaux.");
+      all.kind = Item::Kind::Action;
+      all.activate = [layer] {
+        std::vector<Config::Location> keys;
+        for (const auto& [loc, value] : layer->GetLayerMap())
+        {
+          if (value)
+            keys.push_back(loc);
+        }
+        for (const auto& loc : keys)
+          (void)layer->DeleteKey(loc);
+      };
+      c.items.push_back(std::move(all));
+    }
+    for (const auto& [loc, value] : layer->GetLayerMap())
+    {
+      if (!value)
+        continue;
+      Item line;
+      line.label = line_name(loc);
+      line.help = Tr("Ta ligne (fichier User/GameSettings). A : la supprimer.");
+      line.kind = Item::Kind::Action;
+      const Config::Location where = loc;
+      line.value = [layer, where] {
+        const auto& map = layer->GetLayerMap();
+        const auto it = map.find(where);
+        return (it != map.end() && it->second) ? QString::fromStdString(*it->second) :
+                                                 Tr("supprimée");
+      };
+      line.activate = [layer, where] { (void)layer->DeleteKey(where); };
+      c.items.push_back(std::move(line));
+    }
+    if (game_defaults)
+    {
+      for (const auto& [loc, value] : game_defaults->GetLayerMap())
+      {
+        if (!value)
+          continue;
+        Item line;
+        line.label = line_name(loc);
+        line.help = Tr("Réglage de Dolphin pour ce jeu (lecture seule) : change-le dans les "
+                       "autres catégories, ta valeur passe avant.");
+        line.kind = Item::Kind::Action;
+        const QString v = QString::fromStdString(*value);
+        line.value = [v] { return Tr("Dolphin : %1").arg(v); };
+        line.activate = [] {};
+        c.items.push_back(std::move(line));
+      }
+    }
     cats.push_back(std::move(c));
   }
   {

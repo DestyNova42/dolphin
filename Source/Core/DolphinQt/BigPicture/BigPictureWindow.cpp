@@ -4648,7 +4648,10 @@ void BigPictureWindow::OpenGameSettingsFor(const Entry& entry, bool cheats_only)
   m_game_settings.clear();
   if (!cheats_only)
   {
-    m_game_settings = BuildBigPictureGameSettings(m_game_layer);
+    // Dolphin's own settings for this game (Sys/GameSettings), shown as the default
+    auto defaults = std::make_shared<Config::Layer>(
+        ConfigLoaders::GenerateGlobalGameConfigLoader(id, rev));
+    m_game_settings = BuildBigPictureGameSettings(m_game_layer, defaults);
     for (auto& cat : BuildBigPictureGameExtras(m_game_layer, id, entry.title,
                                                [this](const QString& t) { Toast(t); }))
       m_game_settings.push_back(std::move(cat));

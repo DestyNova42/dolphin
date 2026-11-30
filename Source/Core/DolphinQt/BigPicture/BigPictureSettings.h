@@ -124,7 +124,8 @@ std::vector<BigPictureSettingCategory> BuildBigPictureSettings(const BigPictureS
 
 // Per-game settings, written to the game's INI in GameSettings (layer kept alive by the caller).
 std::vector<BigPictureSettingCategory>
-BuildBigPictureGameSettings(const std::shared_ptr<Config::Layer>& layer);
+BuildBigPictureGameSettings(const std::shared_ptr<Config::Layer>& layer,
+                            const std::shared_ptr<Config::Layer>& game_defaults = nullptr);
 
 // Short list for the pause menu.
 std::vector<BigPictureSettingCategory> BuildBigPictureQuickSettings();
