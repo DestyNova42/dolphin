@@ -20,6 +20,7 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QTransform>
 #include <QWidget>
 
 #include "Common/CommonTypes.h"
@@ -191,6 +192,20 @@ private:
     Recent,
     Favorites,
     Settings,
+  };
+
+  // The sections of the side bar, from top to bottom.
+  enum class Section
+  {
+    Home,
+    Library,
+    Favorites,
+    Shots,
+    Saves,
+    Stats,
+    Pads,
+    Settings,
+    Count,
   };
 
   struct Entry
@@ -374,7 +389,7 @@ private:
   bool m_intro_done = false;
   Mode m_mode = Mode::Library;
   Mode m_mode_before_setup = Mode::Library;
-  Tab m_tab = Tab::All;
+  Tab m_tab = Tab::Recent;
   int m_selected = 0;
   int m_menu_index = 0;
   QSet<QString> m_favorites;
@@ -575,6 +590,52 @@ private:
   QChar InitialOf(const Entry& e) const;
   void JumpLetter(int dir);
   void DrawJumpLetter(QPainter& painter);
+
+  // ---- side bar and its sections
+  Section m_section = Section::Home;
+  int m_filter = 0;             // library: 0 = every game, 1 = GameCube, 2 = Wii
+  bool m_filter_focus = false;  // the row of filters has the focus
+  bool m_home_all = false;      // nothing played yet: the home screen shows every game
+  int m_land_index = 0;         // "Sauvegardes" / "Manettes": focused card
+  int m_row_first = 0;          // home: first cover shown
+  qreal m_row_scroll = 0;
+  int m_grid_first = 0;         // library: first row shown
+  qreal m_grid_scroll = 0;
+  qreal m_rail_y = -1;          // sliding highlight of the side bar
+  qreal m_hint_margin = 0;      // side margins of the hints (0 = default)
+  // While a section is drawn next to the side bar, the screen "is" the area on its right:
+  // every screen lays itself out from width(), so it fits without knowing about the bar.
+  int m_vw = 0;
+  qreal m_hit_dx = 0;           // clickable areas are shifted like the drawing
+  int width() const { return m_vw > 0 ? m_vw : QWidget::width(); }
+  QRect rect() const { return QRect(0, 0, width(), height()); }
+  qreal RailW() const;
+  void GoSection(Section section, int dir);
+  void StepSection(int dir);
+  void HandleLanding(Action action);
+  int LandingCount() const;
+  void ActivateLanding(int index);
+  void BeginContent(QPainter& painter);
+  void EndContent(QPainter& painter);
+  void DrawRail(QPainter& painter);
+  void DrawHeader(QPainter& painter, const QString& title, const QString& sub);
+  void DrawPanel(QPainter& painter, const QRectF& rect, qreal radius);
+  void DrawCover(QPainter& painter, const Entry& entry, const QRectF& rect, qreal focus);
+  void DrawAction(QPainter& painter, const QRectF& rect, const QString& icon, const QString& label,
+                  bool primary, bool focused);
+  void DrawGlyph(QPainter& painter, int glyph, const QRectF& rect, const QColor& color);
+  void DrawHome(QPainter& painter);
+  void DrawGrid(QPainter& painter);
+  void DrawLanding(QPainter& painter);
+  void DrawGlow(QPainter& painter, const QColor& glow, qreal strength);
+  struct HeroLabel
+  {
+    QString icon, text;
+    bool primary;
+  };
+  HeroLabel LabelOfHero(int b, bool favorite) const;
+  QString LastPlayedText(const Entry& entry) const;
+  QString PlayTimeText(const Entry& entry) const;
   int m_jump_dir = 0;
   qint64 m_jump_last = 0;
   QString m_jump_letter;

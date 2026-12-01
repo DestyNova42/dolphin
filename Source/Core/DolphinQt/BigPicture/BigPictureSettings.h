@@ -82,6 +82,9 @@ enum class Effect
   Waves,
   None,
   Cube3D,
+  Ribbons,
+  Grid,
+  Stars,
 };
 // The colours of the GameCube models
 enum class Theme

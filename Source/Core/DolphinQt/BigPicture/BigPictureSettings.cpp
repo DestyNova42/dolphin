@@ -236,7 +236,7 @@ View GetView()
 }
 Effect GetEffect()
 {
-  return static_cast<Effect>(std::clamp(Pref("bigpicture/effect", 0), 0, 5));
+  return static_cast<Effect>(std::clamp(Pref("bigpicture/effect", 0), 0, 8));
 }
 Theme GetTheme()
 {
@@ -572,7 +572,7 @@ std::vector<BigPictureSettingCategory> BuildBigPictureSettings(const BigPictureS
         Tr("Effet d'arrière-plan"), Tr("L'animation qui vit derrière la bibliothèque."),
         QStringLiteral("bigpicture/effect"),
         {Tr("Halo"), Tr("Particules"), Tr("Cubes"), Tr("Vagues"), Tr("Aucun"),
-         Tr("Cube 3D (BIOS)")},
+         Tr("Cube 3D (BIOS)"), Tr("Rubans"), Tr("Grille"), Tr("Étoiles")},
         0, changed));
     c.items.push_back(PrefChoice(Tr("Transitions"),
                                  Tr("L'effet utilisé quand on change d'onglet ou d'écran."),
