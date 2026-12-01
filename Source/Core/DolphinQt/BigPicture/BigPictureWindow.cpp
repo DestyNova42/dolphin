@@ -2513,7 +2513,8 @@ qreal BigPictureWindow::DrawPillButton(QPainter& painter, qreal x, qreal y, cons
   const qreal k = height() / 1080.0;
   const QFont font = Font(false, int((primary ? 24 : 22) * k), primary ? 600 : 500);
   const QFontMetricsF fm(font);
-  const qreal icon_size = (primary ? 40 : 36) * k;
+  // no icon: no room kept for one
+  const qreal icon_size = icon.isEmpty() && forced_width <= 0 ? -14 * k : (primary ? 40 : 36) * k;
   const qreal h = 68 * k;
   const qreal w = forced_width > 0 ?
                       forced_width :
@@ -3356,7 +3357,7 @@ void BigPictureWindow::DrawHero(QPainter& painter, const Entry& sel, qreal left,
     {
       const bool primary = b == HERO_PLAY;
       const QString icon = b == HERO_PLAY ? QStringLiteral("A") :
-                           b == HERO_NEW  ? QStringLiteral("Start-Pause") :
+                           b == HERO_NEW  ? QString() :
                            b == HERO_SETTINGS ? QStringLiteral("X") :
                                                 QStringLiteral("Y");
       const QString label = b == HERO_PLAY     ? tr("Jouer") :
