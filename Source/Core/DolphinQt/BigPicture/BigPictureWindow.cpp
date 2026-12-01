@@ -2315,6 +2315,8 @@ QFont BigPictureWindow::LogoFont(int px) const
   QFont font(m_logo_family);
   font.setPixelSize(std::max(1, int(px * 0.92)));
   font.setHintingPreference(QFont::PreferNoHinting);
+  // all capitals: the lowercase letters of this font are another, irregular set
+  font.setCapitalization(QFont::AllUppercase);
   return font;
 }
 
