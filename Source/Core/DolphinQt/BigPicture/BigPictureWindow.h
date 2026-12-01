@@ -624,6 +624,8 @@ private:
   void DrawAction(QPainter& painter, const QRectF& rect, const QString& icon, const QString& label,
                   bool primary, bool focused);
   void DrawGlyph(QPainter& painter, int glyph, const QRectF& rect, const QColor& color);
+  void DrawDisc(QPainter& painter, const Entry& entry, const QPointF& centre, qreal wii_radius);
+  void DrawMemoryCard(QPainter& painter, const QRectF& card, const QString& name, bool active);
   void DrawHome(QPainter& painter);
   void DrawGrid(QPainter& painter);
   void DrawLanding(QPainter& painter);

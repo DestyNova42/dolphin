@@ -2948,24 +2948,10 @@ void BigPictureWindow::DrawScene(QPainter& painter)
     // Loading screen: the cover in the middle, a spinner, then the game fades in behind.
     const qreal k = height() / 1080.0;
     DrawBackground(painter);
-    const QSizeF cs(330 * k, 462 * k);
-    const QRectF cr((width() - cs.width()) / 2, height() / 2.0 - cs.height() / 2 - 60 * k,
-                    cs.width(), cs.height());
-    const QPixmap cover =
-        m_running_entry.game ? CoverFor(m_running_entry, cs.toSize()) : QPixmap();
-    QPainterPath clip;
-    clip.addRoundedRect(cr, 20 * k, 20 * k);
-    if (!cover.isNull())
-    {
-      painter.save();
-      painter.setClipPath(clip, Qt::IntersectClip);
-      painter.drawPixmap(cr, cover, QRectF(cover.rect()));
-      painter.restore();
-    }
-    else
-    {
-      painter.fillPath(clip, RAISED);
-    }
+    // The game's disc turning, at its real size: 12 cm for the Wii, 8 cm for the GameCube
+    const QRectF cr((width() - 400 * k) / 2, height() / 2.0 - 280 * k, 400 * k, 400 * k);
+    if (m_running_entry.game)
+      DrawDisc(painter, m_running_entry, cr.center(), 196 * k);
     painter.setFont(Font(true, int(36 * k), 700));
     painter.setPen(TEXT);
     painter.drawText(QRectF(0, cr.bottom() + 30 * k, width(), 50 * k), Qt::AlignCenter,
@@ -3004,9 +2990,9 @@ void BigPictureWindow::DrawScene(QPainter& painter)
     }
     else
     {
-      // spinner
+      // spinner (the disc already turns when there is one)
       const QPointF sc(width() / 2.0, cr.bottom() + 130 * k);
-      for (int i = 0; i < 12; ++i)
+      for (int i = 0; i < (m_running_entry.game ? 0 : 12); ++i)
       {
         const qreal a = i * std::numbers::pi / 6 + m_time * 5;
         QColor c = TEXT;
@@ -4597,7 +4583,7 @@ void BigPictureWindow::DrawPause(QPainter& painter)
   constexpr int COLS = 4;
   const qreal gap = 22 * k;
   const qreal cw = (sw - (COLS - 1) * gap) / COLS;
-  const qreal th = cw * 9 / 16;
+  const qreal th = cw / std::clamp<qreal>(m_game_aspect, 1.2, 1.8);
   const qreal ch = th + 76 * k;
   for (int s = 1; s <= SLOT_COUNT; ++s)
   {
@@ -4624,8 +4610,7 @@ void BigPictureWindow::DrawPause(QPainter& painter)
     if (when != 0 && !m_slot_thumbs[s].isNull())
     {
       // The capture is the game's picture: shown whole, at the game's proportions
-      const qreal iw = std::min(cw, th * m_game_aspect);
-      painter.drawPixmap(QRectF(tr_.center().x() - iw / 2, tr_.top(), iw, th), m_slot_thumbs[s],
+      painter.drawPixmap(tr_, m_slot_thumbs[s],
                          QRectF(m_slot_thumbs[s].rect()));
     }
     else
@@ -5624,23 +5609,28 @@ void BigPictureWindow::DrawMemcards(QPainter& painter)
                    tr("Cartes mémoire"));
 
   const qreal gap = 60 * k;
-  const qreal pw = (width() - 160 * k - gap) / 2;
+  // Cards a little taller than wide, like the real ones, side by side in the middle
+  const qreal pw = std::min<qreal>((width() - 160 * k - gap) / 2, 660 * k);
+  const qreal cards_x = (width() - 2 * pw - gap) / 2;
   for (int slot = 0; slot < 2; ++slot)
   {
     const CardView& view = m_cards[slot];
     const bool active = slot == m_mc_card;
-    const QRectF panel(80 * k + slot * (pw + gap), top + 20 * k, pw, 640 * k);
-    painter.setPen(active ? QPen(TEXT, 3 * k) : Qt::NoPen);
-    painter.setBrush(SURFACE);
-    painter.drawRoundedRect(panel, 26 * k, 26 * k);
+    // Each slot is drawn as a memory card: the saves live in its label
+    const QRectF card(cards_x + slot * (pw + gap), top + 20 * k, pw, 640 * k);
+    DrawMemoryCard(painter, card, slot == 0 ? tr("Emplacement A") : tr("Emplacement B"), active);
+    const QRectF panel = card.adjusted(28 * k, 56 * k, -28 * k, -112 * k);
+    painter.setPen(QPen(QColor(96, 101, 128), 2 * k));
+    painter.setBrush(SURFACE_DEEP);
+    painter.drawRoundedRect(panel, 18 * k, 18 * k);
 
-    painter.setFont(Font(true, int(28 * k), 700));
+    painter.setFont(Font(true, int(24 * k), 700));
     painter.setPen(TEXT);
-    painter.drawText(QRectF(panel.left() + 30 * k, panel.top() + 22 * k, pw, 40 * k),
-                     Qt::AlignVCenter, slot == 0 ? tr("Emplacement A") : tr("Emplacement B"));
+    painter.drawText(QRectF(panel.left() + 30 * k, panel.top() + 22 * k, panel.width(), 40 * k),
+                     Qt::AlignVCenter, tr("Sauvegardes"));
     painter.setFont(Font(false, int(19 * k), 400));
     painter.setPen(TEXT_SOFT);
-    painter.drawText(QRectF(panel.left(), panel.top() + 22 * k, pw - 30 * k, 40 * k),
+    painter.drawText(QRectF(panel.left(), panel.top() + 22 * k, panel.width() - 30 * k, 40 * k),
                      Qt::AlignVCenter | Qt::AlignRight,
                      view.card ? tr("%1 blocs libres").arg(view.free_blocks) : QString());
 
@@ -5660,7 +5650,7 @@ void BigPictureWindow::DrawMemcards(QPainter& painter)
     }
 
     // Grid of animated save icons, like the GameCube's memory card screen
-    const qreal cell = (pw - 60 * k) / COLS;
+    const qreal cell = (panel.width() - 60 * k) / COLS;
     const qreal icon = std::min<qreal>(cell - 24 * k, 96 * k);
     const qreal grid_top = panel.top() + 90 * k;
     const int rows_visible = int((panel.height() - 110 * k) / cell);
@@ -5707,7 +5697,7 @@ void BigPictureWindow::DrawMemcards(QPainter& painter)
     {
       const SaveIcon& save =
           view.saves[std::clamp(m_mc_index, 0, static_cast<int>(view.saves.size()) - 1)];
-      const QRectF info(panel.left(), panel.bottom() + 24 * k, pw, 180 * k);
+      const QRectF info(card.left(), card.bottom() + 24 * k, card.width(), 180 * k);
       painter.setPen(Qt::NoPen);
       painter.setBrush(SURFACE);
       painter.drawRoundedRect(info, 22 * k, 22 * k);
@@ -5718,11 +5708,15 @@ void BigPictureWindow::DrawMemcards(QPainter& painter)
       painter.setFont(Font(true, int(24 * k), 700));
       painter.setPen(TEXT);
       painter.drawText(QRectF(tx, info.top() + 24 * k, info.right() - tx - 20 * k, 36 * k),
-                       Qt::AlignVCenter, save.title);
+                       Qt::AlignVCenter,
+                       painter.fontMetrics().elidedText(save.title, Qt::ElideRight,
+                                                        int(info.right() - tx - 20 * k)));
       painter.setFont(Font(false, int(19 * k), 400));
       painter.setPen(TEXT_SOFT);
       painter.drawText(QRectF(tx, info.top() + 64 * k, info.right() - tx - 20 * k, 32 * k),
-                       Qt::AlignVCenter, save.comment);
+                       Qt::AlignVCenter,
+                       painter.fontMetrics().elidedText(save.comment, Qt::ElideRight,
+                                                        int(info.right() - tx - 20 * k)));
       painter.drawText(QRectF(tx, info.top() + 100 * k, info.right() - tx - 20 * k, 32 * k),
                        Qt::AlignVCenter, tr("%n bloc(s)", "", save.blocks));
     }
@@ -8172,7 +8166,7 @@ void BigPictureWindow::DrawGallery(QPainter& painter)
   constexpr int COLS = 4;
   const qreal gx = 80 * k, gy = 220 * k, gap = 24 * k;
   const qreal cw = (width() - 2 * gx - (COLS - 1) * gap) / COLS;
-  const qreal ch = cw * 9 / 16;
+  const qreal ch = cw * 3 / 4;
   const qreal row_h = ch + 56 * k;
   const int rows = std::max(1, int((height() - gy - 120 * k) / row_h));
   const int sel_row = m_shot_index / COLS;
@@ -8182,7 +8176,8 @@ void BigPictureWindow::DrawGallery(QPainter& painter)
   for (int i = first_row * COLS; i < std::min(count, (first_row + rows) * COLS); ++i)
   {
     const int col = i % COLS, row = i / COLS - first_row;
-    const QRectF r(gx + col * (cw + gap), gy + row * row_h, cw, ch);
+    const QRectF cell(gx + col * (cw + gap), gy + row * row_h, cw, ch);
+    QRectF r = cell;
     const QString& path = m_shots[i];
     auto it = m_shot_thumbs.find(path);
     if (it == m_shot_thumbs.end() && loaded < 2)
@@ -8194,6 +8189,13 @@ void BigPictureWindow::DrawGallery(QPainter& painter)
         reader.setScaledSize(full.scaled(int(cw), int(ch), Qt::KeepAspectRatioByExpanding));
       it = m_shot_thumbs.emplace(path, QPixmap::fromImage(reader.read())).first;
       ++loaded;
+    }
+    if (it != m_shot_thumbs.end() && !it->second.isNull())
+    {
+      // The frame has the picture's own proportions (4:3 or 16:9), inside a 4:3 cell
+      const QSizeF fit = QSizeF(it->second.size()).scaled(cell.size(), Qt::KeepAspectRatio);
+      r = QRectF(cell.center().x() - fit.width() / 2, cell.bottom() - fit.height(), fit.width(),
+                 fit.height());
     }
     QPainterPath clip;
     clip.addRoundedRect(r, 14 * k, 14 * k);
@@ -8220,9 +8222,9 @@ void BigPictureWindow::DrawGallery(QPainter& painter)
     }
     painter.setFont(Font(false, int(18 * k), active ? 600 : 400));
     painter.setPen(active ? TEXT : TEXT_SOFT);
-    painter.drawText(QRectF(r.left(), r.bottom() + 8 * k, r.width(), 30 * k), Qt::AlignVCenter,
+    painter.drawText(QRectF(cell.left(), r.bottom() + 8 * k, cell.width(), 30 * k), Qt::AlignVCenter,
                      QFontMetricsF(painter.font())
-                         .elidedText(ShotGameTitle(path), Qt::ElideRight, r.width()));
+                         .elidedText(ShotGameTitle(path), Qt::ElideRight, cell.width()));
     AddHit(r, [this, i] {
       if (m_shot_index == i)
         HandleGallery(Action::Accept);
@@ -9183,7 +9185,9 @@ void BigPictureWindow::DrawHome(QPainter& painter)
   const QRectF panel(x0, 116 * k, x1 - x0, 428 * k);
   DrawPanel(painter, panel, 28 * k);
   const bool resume = HasResume(*sel);
-  const QRectF img(panel.left() + 22 * k, panel.top() + 22 * k, 680 * k, 384 * k);
+  const QRectF img(panel.left() + 22 * k, panel.top() + 22 * k,
+                   384 * k * (resume ? std::clamp<qreal>(ResumeAspect(*sel), 1.2, 1.8) : 4.0 / 3.0),
+                   384 * k);
   const qreal e = EaseOut(m_hero_t);
   painter.save();
   painter.setOpacity(0.25 + 0.75 * e);
@@ -9602,7 +9606,8 @@ void BigPictureWindow::DrawGrid(QPainter& painter)
       // The saved moment
       const QPixmap& shot = ResumeShot(sel);
       const qreal ih = std::min<qreal>(btop - y - 18 * k, aw / ResumeAspect(sel));
-      const QRectF ir(ax, y, aw, ih);
+      const qreal iw = std::min<qreal>(aw, ih * ResumeAspect(sel));
+      const QRectF ir(ax + (aw - iw) / 2, y, iw, ih);
       QPainterPath clip;
       clip.addRoundedRect(ir, 14 * k, 14 * k);
       painter.save();
@@ -9822,4 +9827,167 @@ void BigPictureWindow::DrawLanding(QPainter& painter)
                {QStringLiteral("B"), tr("Accueil")},
                {QStringLiteral("Start-Pause"), tr("Menu")}});
   }
+}
+
+// ================================================================== disc and memory card
+
+void BigPictureWindow::DrawDisc(QPainter& painter, const Entry& e, const QPointF& c, qreal wii_r)
+{
+  const qreal k = height() / 1080.0;
+  const bool wii = IsWii(*e.game);
+  const qreal r = wii ? wii_r : wii_r * 8.0 / 12.0;  // 12 cm and 8 cm discs
+  const qreal angle = std::fmod(m_time * 150.0, 360.0);
+
+  // Soft shadow under the disc
+  {
+    const QPointF sc(c.x(), c.y() + wii_r + 22 * k);
+    painter.save();
+    painter.translate(sc);
+    painter.scale(1, 0.12);
+    QRadialGradient g(QPointF(0, 0), r);
+    g.setColorAt(0, QColor(0, 0, 0, 120));
+    g.setColorAt(1, QColor(0, 0, 0, 0));
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(g);
+    painter.drawEllipse(QPointF(0, 0), r, r);
+    painter.restore();
+  }
+
+  painter.save();
+  painter.translate(c);
+  const auto ring = [](qreal outer, qreal inner) {
+    QPainterPath p;
+    p.addEllipse(QPointF(0, 0), outer, outer);
+    p.addEllipse(QPointF(0, 0), inner, inner);
+    return p;  // odd-even fill: a ring
+  };
+  const qreal hole = r * 0.125, hub = r * 0.30;
+  const QPainterPath face = ring(r, hole);
+  const QPainterPath label = ring(r * 0.962, hub);
+
+  painter.save();
+  painter.rotate(angle);
+  painter.setPen(Qt::NoPen);
+  painter.fillPath(face, QColor(232, 234, 240));  // clear plastic edge
+  if (wii)
+  {
+    painter.fillPath(label, QColor(92, 196, 244));
+  }
+  else
+  {
+    // GameCube: the game's colour on top, a black band below
+    QColor top = AmbientFor(e);
+    if (!top.isValid() || top == SURFACE)
+      top = QColor(72, 86, 152);
+    float h, sat, l, al;
+    top.getHslF(&h, &sat, &l, &al);
+    top = QColor::fromHslF(h < 0 ? 0.64f : h, std::clamp(sat, 0.25f, 0.75f),
+                           std::clamp(l, 0.36f, 0.52f));
+    painter.fillPath(label, top);
+    painter.save();
+    painter.setClipPath(label);
+    painter.fillRect(QRectF(-r, r * 0.34, 2 * r, r), QColor(14, 14, 18));
+    painter.restore();
+  }
+  // Hub: clear plastic with its rings
+  painter.fillPath(ring(hub, hole), QColor(238, 240, 246, 240));
+  painter.setBrush(Qt::NoBrush);
+  for (const qreal f : {1.0, 0.72, 0.52})
+  {
+    painter.setPen(QPen(QColor(178, 183, 198), std::max<qreal>(1, 1.4 * k)));
+    painter.drawEllipse(QPointF(0, 0), hub * f, hub * f);
+  }
+  // The game's name and its code, printed on the disc
+  {
+    const QFont tf = Font(true, std::max(8, int(r * 0.105)), 700);
+    painter.setFont(tf);
+    painter.setPen(QColor(255, 255, 255, 240));
+    const qreal tw = r * 1.25;
+    painter.drawText(QRectF(-tw / 2, -r * 0.74, tw, r * 0.30), Qt::AlignCenter,
+                     QFontMetricsF(tf).elidedText(e.title, Qt::ElideRight, tw));
+    QFont idf = Font(false, std::max(7, int(r * 0.075)), 600);
+    idf.setLetterSpacing(QFont::AbsoluteSpacing, r * 0.02);
+    painter.setFont(idf);
+    painter.setPen(QColor(255, 255, 255, 215));
+    painter.drawText(QRectF(-r * 0.6, r * 0.50, r * 1.2, r * 0.24), Qt::AlignCenter,
+                     QString::fromStdString(e.game->GetGameID()));
+  }
+  painter.restore();
+
+  // Light on the surface: it stays in place while the disc turns
+  QConicalGradient sheen(QPointF(0, 0), 35);
+  sheen.setColorAt(0.00, QColor(255, 255, 255, 0));
+  sheen.setColorAt(0.06, QColor(255, 255, 255, 70));
+  sheen.setColorAt(0.13, QColor(255, 255, 255, 0));
+  sheen.setColorAt(0.50, QColor(255, 255, 255, 0));
+  sheen.setColorAt(0.56, QColor(255, 255, 255, 46));
+  sheen.setColorAt(0.63, QColor(255, 255, 255, 0));
+  sheen.setColorAt(1.00, QColor(255, 255, 255, 0));
+  painter.fillPath(face, sheen);
+  painter.setBrush(Qt::NoBrush);
+  painter.setPen(QPen(QColor(255, 255, 255, 90), std::max<qreal>(1, 1.5 * k)));
+  painter.drawEllipse(QPointF(0, 0), r, r);
+  painter.setPen(QPen(QColor(0, 0, 0, 60), std::max<qreal>(1, k)));
+  painter.drawEllipse(QPointF(0, 0), hole, hole);
+  painter.restore();
+}
+
+void BigPictureWindow::DrawMemoryCard(QPainter& painter, const QRectF& card, const QString& name,
+                                      bool active)
+{
+  const qreal k = height() / 1080.0;
+  const QColor body(150, 157, 188);
+  const QColor dark(104, 110, 140), light(196, 201, 224);
+
+  // The shape of a memory card: rounded, with grips cut in both sides near the bottom
+  QPainterPath shape;
+  shape.addRoundedRect(card, 24 * k, 24 * k);
+  QPainterPath grips;
+  for (int side = 0; side < 2; ++side)
+  {
+    const qreal x = side == 0 ? card.left() : card.right();
+    for (int j = 0; j < 3; ++j)
+      grips.addEllipse(QPointF(x, card.bottom() - 150 * k + j * 34 * k), 7 * k, 12 * k);
+  }
+  shape = shape.subtracted(grips);
+
+  painter.save();
+  painter.setPen(Qt::NoPen);
+  painter.translate(0, 9 * k);
+  painter.fillPath(shape, QColor(0, 0, 0, 70));
+  painter.translate(0, -9 * k);
+  QLinearGradient g(card.topLeft(), card.bottomLeft());
+  g.setColorAt(0, body.lighter(110));
+  g.setColorAt(1, body.darker(108));
+  painter.fillPath(shape, g);
+  painter.setBrush(Qt::NoBrush);
+  painter.setPen(QPen(light, 2 * k));
+  painter.drawPath(shape);
+
+  // The small arrow at the top
+  QPolygonF arrow;
+  const QPointF ac(card.center().x(), card.top() + 30 * k);
+  arrow << QPointF(ac.x(), ac.y() - 10 * k) << QPointF(ac.x() + 11 * k, ac.y() + 8 * k)
+        << QPointF(ac.x() - 11 * k, ac.y() + 8 * k);
+  painter.setPen(Qt::NoPen);
+  painter.setBrush(dark);
+  painter.drawPolygon(arrow);
+
+  // The name, pressed into the plastic
+  QFont f = Font(true, int(30 * k), 700);
+  f.setLetterSpacing(QFont::AbsoluteSpacing, 7 * k);
+  painter.setFont(f);
+  const QRectF tr_(card.left(), card.bottom() - 96 * k, card.width(), 70 * k);
+  painter.setPen(light);
+  painter.drawText(tr_.translated(0, 2 * k), Qt::AlignCenter, name.toUpper());
+  painter.setPen(dark);
+  painter.drawText(tr_, Qt::AlignCenter, name.toUpper());
+
+  if (active)
+  {
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(TEXT, 4 * k));
+    painter.drawRoundedRect(card.adjusted(-9 * k, -9 * k, 9 * k, 9 * k), 31 * k, 31 * k);
+  }
+  painter.restore();
 }
