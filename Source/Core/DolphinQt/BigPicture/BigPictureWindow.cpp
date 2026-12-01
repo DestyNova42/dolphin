@@ -493,6 +493,7 @@ BigPictureWindow::BigPictureWindow(const GameListModel& model, QWidget* parent)
   };
   m_display_family = load_font(QStringLiteral("SpaceGrotesk.ttf"));
   m_text_family = load_font(QStringLiteral("Inter.ttf"));
+  m_logo_family = load_font(QStringLiteral("GameCube.ttf"));
 
   const QStringList favorites =
       Settings::GetQSettings().value(QStringLiteral("bigpicture/favorites")).toStringList();
@@ -2308,6 +2309,15 @@ QString BigPictureWindow::ControllerName() const
 
 // ================================================================== drawing helpers
 
+// The lettering of the logo (GameCube.ttf)
+QFont BigPictureWindow::LogoFont(int px) const
+{
+  QFont font(m_logo_family);
+  font.setPixelSize(std::max(1, int(px * 0.92)));
+  font.setHintingPreference(QFont::PreferNoHinting);
+  return font;
+}
+
 QFont BigPictureWindow::Font(bool display, int px, int weight) const
 {
   QFont font(display ? m_display_family : m_text_family);
@@ -3102,7 +3112,7 @@ void BigPictureWindow::DrawIntro(QPainter& painter)
   const qreal title_a = EaseOut((t - 0.42) / 0.25) * (1 - EaseInOut((t - 0.85) / 0.15));
   QFont title = Font(true, int(84 * k), 700);
   title.setLetterSpacing(QFont::AbsoluteSpacing, -2 * k);
-  painter.setFont(title);
+  painter.setFont(LogoFont(int(84 * k)));
   painter.setOpacity(title_a);
   painter.setPen(TEXT);
   painter.drawText(QRectF(0, c.y() + 170 * k + (1 - title_a) * 20 * k, width(), 100 * k),
@@ -3132,7 +3142,7 @@ void BigPictureWindow::DrawTopBar(QPainter& painter)
   painter.setBrush(Qt::NoBrush);
   painter.drawPath(CubePath(38 * k));
   painter.restore();
-  painter.setFont(Font(true, int(30 * k), 700));
+  painter.setFont(LogoFont(int(30 * k)));
   painter.setPen(TEXT);
   painter.drawText(QRectF(136 * k, cy - 30 * k, 400 * k, 60 * k), Qt::AlignVCenter,
                    QStringLiteral("Dolphin"));
@@ -4018,7 +4028,7 @@ void BigPictureWindow::DrawMenu(QPainter& painter)
   painter.setFont(label);
   painter.setPen(ACCENT_SOFT);
   painter.drawText(QRectF(64 * k, 80 * k, 600 * k, 30 * k), Qt::AlignVCenter, tr("MENU"));
-  painter.setFont(Font(true, int(48 * k), 700));
+  painter.setFont(LogoFont(int(48 * k)));
   painter.setPen(TEXT);
   painter.drawText(QRectF(64 * k, 116 * k, 600 * k, 64 * k), Qt::AlignVCenter,
                    QStringLiteral("Dolphin"));
@@ -6122,7 +6132,7 @@ void BigPictureWindow::DrawIntroGameCube(QPainter& painter)
   if (title > 0)
   {
     painter.setOpacity(EaseOut(title));
-    painter.setFont(Font(true, int(76 * k), 700));
+    painter.setFont(LogoFont(int(76 * k)));
     painter.setPen(Qt::white);
     const qreal ty = origin.y() + 3 * cell + 70 * k + (1 - EaseOut(title)) * 20 * k;
     painter.drawText(QRectF(0, ty, width(), 100 * k), Qt::AlignCenter, QStringLiteral("Dolphin"));

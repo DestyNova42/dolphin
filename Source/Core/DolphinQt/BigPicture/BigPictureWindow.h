@@ -334,6 +334,7 @@ private:
 
   // ---- drawing
   QFont Font(bool display, int px, int weight) const;
+  QFont LogoFont(int px) const;
   void DrawIconRaw(QPainter& painter, const QString& name, const QRectF& rect);
   void DrawIcon(QPainter& painter, const QString& name, const QRectF& rect);
   void CancelLaunch();
@@ -439,6 +440,7 @@ private:
 
   QString m_display_family;
   QString m_text_family;
+  QString m_logo_family;
 
   QHash<QString, QPixmap> m_cover_cache;
   QHash<QString, QPixmap> m_banner_cache;
