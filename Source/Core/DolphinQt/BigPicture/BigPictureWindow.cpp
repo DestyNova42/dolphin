@@ -964,6 +964,13 @@ void BigPictureWindow::ApplyTab()
     break;
   case Tab::Recent:
   {
+    if (settings.value(QStringLiteral("bigpicture/sort_home"), 1).toInt() != 1)
+    {
+      // Home sorted by name or by time played: every game
+      m_entries = m_all;
+      m_home_all = false;
+      break;
+    }
     std::vector<std::pair<qint64, Entry>> recent;
     for (const Entry& e : m_all)
     {
@@ -994,8 +1001,10 @@ void BigPictureWindow::ApplyTab()
   }
 
   // Sorting (not the "Recent" tab, which is already by date)
-  const int sort = settings.value(QStringLiteral("bigpicture/sort"), 0).toInt();
-  if (m_tab != Tab::Recent && sort != 0)
+  const int sort = m_tab == Tab::Recent ?
+                       (settings.value(QStringLiteral("bigpicture/sort_home"), 1).toInt() == 2 ? 2 : 0) :
+                       settings.value(QStringLiteral("bigpicture/sort"), 0).toInt();
+  if (sort != 0)
   {
     static TimePlayed s_played;
     s_played.Reload();
@@ -1456,6 +1465,50 @@ void BigPictureWindow::ToggleFavorite()
 
 void BigPictureWindow::HandleAction(Action action)
 {
+  // The side bar: Left from the first column gives it the focus, Up / Down change section.
+  const bool rail_mode = m_mode == Mode::Library || m_mode == Mode::Stats ||
+                         (m_mode == Mode::Gallery && !m_shot_view);
+  if (!rail_mode)
+    m_rail_focus = false;
+  if (m_rail_focus)
+  {
+    switch (action)
+    {
+    case Action::Up:
+    case Action::Down:
+    {
+      const int n = static_cast<int>(Section::Count);
+      const int next = std::clamp(static_cast<int>(m_section) + (action == Action::Down ? 1 : -1), 0,
+                                  n - 1);
+      if (next != static_cast<int>(m_section))
+      {
+        m_mode = Mode::Library;
+        GoSection(static_cast<Section>(next), action == Action::Down ? 1 : -1);
+        m_rail_focus = true;
+      }
+      return;
+    }
+    case Action::Right:
+    case Action::Accept:
+    case Action::Back:
+      m_rail_focus = false;
+      m_audio->Play(action == Action::Back ? Sound::Back : Sound::Move);
+      return;
+    case Action::Menu:
+    case Action::PageUp:
+    case Action::PageDown:
+      m_rail_focus = false;
+      break;
+    default:
+      return;
+    }
+  }
+  else if (action == Action::Left && rail_mode && CanEnterRail())
+  {
+    m_rail_focus = true;
+    m_audio->Play(Sound::Move);
+    return;
+  }
   // Captures and statistics are sections of the side bar: L / R still change section there.
   if ((action == Action::PageUp || action == Action::PageDown) &&
       (m_mode == Mode::Stats || (m_mode == Mode::Gallery && !m_shot_view)))
@@ -1791,8 +1844,7 @@ void BigPictureWindow::HandleLibrary(Action action)
     }
     break;
   case Action::Sort:
-    if (!home)
-      CycleSort();
+    CycleSort();
     break;
   case Action::Favorite:
     if (sel)
@@ -2949,9 +3001,10 @@ void BigPictureWindow::DrawScene(QPainter& painter)
     const qreal k = height() / 1080.0;
     DrawBackground(painter);
     // The game's disc turning, at its real size: 12 cm for the Wii, 8 cm for the GameCube
-    const QRectF cr((width() - 400 * k) / 2, height() / 2.0 - 280 * k, 400 * k, 400 * k);
+    // (the frame also holds the disc's reflection, so that the texts start below it)
+    const QRectF cr((width() - 400 * k) / 2, height() / 2.0 - 300 * k, 400 * k, 470 * k);
     if (m_running_entry.game)
-      DrawDisc(painter, m_running_entry, cr.center(), 196 * k);
+      DrawDisc(painter, m_running_entry, QPointF(cr.center().x(), cr.top() + 200 * k), 196 * k);
     painter.setFont(Font(true, int(36 * k), 700));
     painter.setPen(TEXT);
     painter.drawText(QRectF(0, cr.bottom() + 30 * k, width(), 50 * k), Qt::AlignCenter,
@@ -4027,7 +4080,7 @@ void BigPictureWindow::DrawEmpty(QPainter& painter)
   painter.drawText(QRectF(0, height() / 2.0, width(), 50 * k), Qt::AlignCenter, help);
   if (m_mode == Mode::Library)
   {
-    DrawHints(painter, {{QStringLiteral("L"), QString()}, {QStringLiteral("R"), tr("Section")}},
+    DrawHints(painter, {{QStringLiteral("D-Pad-L"), tr("Sections")}},
               {{QStringLiteral("Start-Pause"), tr("Menu")}});
   }
 }
@@ -6606,6 +6659,7 @@ void BigPictureWindow::Launch(const Entry& entry, int disc, bool resume)
   m_audio->StopMusic();
   BeginTransition(0);
   m_mode = Mode::Launching;
+  m_launch_start = m_time;
   m_fade_in = 1;
   m_cancelling = false;
   m_cancel_t = 0;
@@ -6721,14 +6775,17 @@ void BigPictureWindow::SaveResume()
 
 void BigPictureWindow::CycleSort()
 {
-  if (m_tab == Tab::Recent || m_tab == Tab::Settings)
+  if (m_tab == Tab::Settings)
   {
     m_audio->Play(Sound::Error);
     return;
   }
   auto& settings = Settings::GetQSettings();
-  const int sort = (settings.value(QStringLiteral("bigpicture/sort"), 0).toInt() + 1) % 3;
-  settings.setValue(QStringLiteral("bigpicture/sort"), sort);
+  // The home screen has its own order (most recent first by default)
+  const bool home = m_tab == Tab::Recent;
+  const QString key = home ? QStringLiteral("bigpicture/sort_home") : QStringLiteral("bigpicture/sort");
+  const int sort = (settings.value(key, home ? 1 : 0).toInt() + 1) % 3;
+  settings.setValue(key, sort);
   m_audio->Play(Sound::Toggle);
   BeginTransition(0);
   ApplyTab();
@@ -7085,6 +7142,7 @@ void BigPictureWindow::LaunchWiiMenu()
   m_audio->StopMusic();
   BeginTransition(0);
   m_mode = Mode::Launching;
+  m_launch_start = m_time;
   m_fade_in = 1;
   QTimer::singleShot(350, this, [this] { emit LaunchRequested(QStringLiteral("wii-menu:"), {}); });
 }
@@ -8647,6 +8705,7 @@ void BigPictureWindow::GoSection(Section section, int dir)
   m_settings_in_items = false;
   m_hero_focus = false;
   m_filter_focus = false;
+  m_rail_focus = false;
   m_land_index = 0;
   m_mode = Mode::Library;
   switch (section)
@@ -8669,6 +8728,32 @@ void BigPictureWindow::GoSection(Section section, int dir)
     OpenGallery();
   else if (section == Section::Stats)
     OpenStats();
+}
+
+bool BigPictureWindow::CanEnterRail() const
+{
+  if (m_mode == Mode::Stats)
+    return true;
+  if (m_mode == Mode::Gallery)
+    return m_shots.empty() || m_shot_index % 4 == 0;
+  switch (m_section)
+  {
+  case Section::Settings:
+    return !m_settings_in_items;
+  case Section::Home:
+    if (m_entries.empty())
+      return true;
+    return m_hero_focus ? m_hero_button == 0 : m_selected == 0;
+  case Section::Library:
+  case Section::Favorites:
+    if (m_filter_focus)
+      return m_filter == 0;
+    if (m_hero_focus)
+      return false;
+    return m_entries.empty() || m_view == Prefs::View::List || m_selected % 6 == 0;
+  default:
+    return true;
+  }
 }
 
 int BigPictureWindow::LandingCount() const
@@ -8945,8 +9030,16 @@ void BigPictureWindow::DrawRail(QPainter& painter)
   if (std::abs(target - m_rail_y) < 0.5)
     m_rail_y = target;
   painter.setPen(Qt::NoPen);
-  painter.setBrush(TEXT);
+  painter.setBrush(m_rail_focus ? TEXT : WithAlpha(TEXT, 0.88));
   painter.drawRoundedRect(QRectF(x, m_rail_y, iw, ih), 14 * k, 14 * k);
+  if (m_rail_focus)
+  {
+    const qreal pulse = 0.75 + 0.25 * std::sin(m_time * 3.2);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(WithAlpha(ACCENT_SOFT, pulse), 3.5 * k));
+    painter.drawRoundedRect(QRectF(x, m_rail_y, iw, ih).adjusted(-5 * k, -5 * k, 5 * k, 5 * k),
+                            18 * k, 18 * k);
+  }
 
   const bool clickable =
       m_mode == Mode::Library || m_mode == Mode::Stats || (m_mode == Mode::Gallery && !m_shot_view);
@@ -9010,12 +9103,14 @@ void BigPictureWindow::DrawRail(QPainter& painter)
     }
   }
   const qreal hy = height() - 62 * k;
-  DrawIcon(painter, QStringLiteral("L"), QRectF(x + 8 * k, hy - 17 * k, 34 * k, 34 * k));
-  DrawIcon(painter, QStringLiteral("R"), QRectF(x + 46 * k, hy - 17 * k, 34 * k, 34 * k));
+  DrawIcon(painter, m_rail_focus ? QStringLiteral("D-Pad-U") : QStringLiteral("D-Pad-L"),
+           QRectF(x + 10 * k, hy - 18 * k, 36 * k, 36 * k));
+  if (m_rail_focus)
+    DrawIcon(painter, QStringLiteral("D-Pad-D"), QRectF(x + 48 * k, hy - 18 * k, 36 * k, 36 * k));
   painter.setFont(Font(false, int(15 * k), 400));
   painter.setPen(TEXT_DIM);
-  painter.drawText(QRectF(x + 90 * k, hy - 17 * k, iw - 90 * k, 34 * k), Qt::AlignVCenter,
-                   tr("Section"));
+  painter.drawText(QRectF(x + (m_rail_focus ? 94 : 56) * k, hy - 17 * k, iw - 60 * k, 34 * k),
+                   Qt::AlignVCenter, m_rail_focus ? tr("Changer") : tr("Sections"));
 }
 
 void BigPictureWindow::DrawHeader(QPainter& painter, const QString& title, const QString& sub)
@@ -9350,8 +9445,9 @@ void BigPictureWindow::DrawHome(QPainter& painter)
                        (l.primary ? 56 : 40) * k;
       const QRectF r(bx, by, bw, bh);
       DrawAction(painter, r, l.icon, l.text, l.primary,
-                 m_hero_focus && static_cast<int>(i) == m_hero_button);
+                 m_hero_focus && !m_rail_focus && static_cast<int>(i) == m_hero_button);
       AddHit(r, [this, i] {
+        m_rail_focus = false;
         m_hero_focus = true;
         m_hero_button = static_cast<int>(i);
         HandleAction(Action::Accept);
@@ -9363,7 +9459,12 @@ void BigPictureWindow::DrawHome(QPainter& painter)
 
   // ---- The row of games
   const qreal label_y = panel.bottom() + 30 * k;
-  const QString row_title = m_home_all ? tr("Tous les jeux") : tr("Récents, puis tous les jeux");
+  const int home_sort =
+      std::clamp(Settings::GetQSettings().value(QStringLiteral("bigpicture/sort_home"), 1).toInt(), 0, 2);
+  const QString row_title = home_sort == 0 ? tr("Tous les jeux") :
+                            home_sort == 2 ? tr("Les plus joués") :
+                            m_home_all     ? tr("Tous les jeux") :
+                                             tr("Récemment joués");
   const QFont label_font = Font(true, int(26 * k), 700);
   painter.setFont(label_font);
   painter.setPen(TEXT);
@@ -9373,6 +9474,30 @@ void BigPictureWindow::DrawHome(QPainter& painter)
   painter.drawText(QRectF(x0 + QFontMetricsF(label_font).horizontalAdvance(row_title) + 14 * k,
                           label_y + 2 * k, 400 * k, 38 * k),
                    Qt::AlignVCenter, tr("%1 / %2").arg(m_selected + 1).arg(m_entries.size()));
+  {
+    // Sort order, changed with Z
+    const QString names[] = {tr("Nom"), tr("Dernière partie"), tr("Temps de jeu")};
+    const QFont bold = Font(false, int(17 * k), 700);
+    const qreal ch_h = 42 * k;
+    const qreal bw = QFontMetricsF(bold).horizontalAdvance(names[home_sort]) + 36 * k;
+    const QRectF chip(x1 - bw, label_y - 2 * k, bw, ch_h);
+    painter.setPen(QPen(LINE, std::max<qreal>(1, 1.2 * k)));
+    painter.setBrush(WithAlpha(SURFACE, 0.85));
+    painter.drawRoundedRect(chip, ch_h / 2, ch_h / 2);
+    painter.setFont(bold);
+    painter.setPen(TEXT);
+    painter.drawText(chip, Qt::AlignCenter, names[home_sort]);
+    AddHit(chip, [this] { HandleAction(Action::Sort); });
+    const QFont normal = Font(false, int(17 * k), 500);
+    painter.setFont(normal);
+    painter.setPen(TEXT_SOFT);
+    const QString label = tr("Trier :");
+    const qreal lw = QFontMetricsF(normal).horizontalAdvance(label);
+    painter.drawText(QRectF(chip.left() - 12 * k - lw, chip.top(), lw + 2, ch_h), Qt::AlignVCenter,
+                     label);
+    DrawIcon(painter, QStringLiteral("Z"),
+             QRectF(chip.left() - 12 * k - lw - 46 * k, chip.center().y() - 17 * k, 36 * k, 34 * k));
+  }
 
   constexpr int COLS = 8;
   const qreal gap = 22 * k;
@@ -9393,11 +9518,14 @@ void BigPictureWindow::DrawHome(QPainter& painter)
   const QFont name_font = Font(false, int(15 * k), 500);
   for (int i = std::max(0, int(m_row_scroll) - 1); i < std::min(count, int(m_row_scroll) + COLS + 2); ++i)
   {
-    const qreal f = m_hero_focus ? 0.0 : EaseOut(m_focus[i]);
+    const qreal f = m_hero_focus || m_rail_focus ? 0.0 : EaseOut(m_focus[i]);
     const QRectF r(x0 + (i - m_row_scroll) * (cw + gap), top, cw, ch);
-    AddHit(r, [this, i] { ClickEntry(i); });
+    AddHit(r, [this, i] {
+      m_rail_focus = false;
+      ClickEntry(i);
+    });
     DrawCover(painter, m_entries[i], r, f);
-    if (m_hero_focus && i == m_selected)
+    if ((m_hero_focus || m_rail_focus) && i == m_selected)
     {
       // The buttons have the focus: the game they belong to stays marked
       painter.setBrush(Qt::NoBrush);
@@ -9520,7 +9648,7 @@ void BigPictureWindow::DrawGrid(QPainter& painter)
     painter.setPen(TEXT_SOFT);
     painter.drawText(QRectF(0, height() / 2.0, width(), 44 * k), Qt::AlignCenter, help);
     m_hint_margin = 56 * k;
-    DrawHints(painter, {{QStringLiteral("L"), QString()}, {QStringLiteral("R"), tr("Section")}},
+    DrawHints(painter, {{QStringLiteral("D-Pad-L"), tr("Sections")}},
               {{QStringLiteral("B"), tr("Accueil")}, {QStringLiteral("Start-Pause"), tr("Menu")}});
     return;
   }
@@ -9707,9 +9835,10 @@ void BigPictureWindow::DrawGrid(QPainter& painter)
       continue;
     AddHit(r, [this, i] {
       m_filter_focus = false;
+      m_rail_focus = false;
       ClickEntry(i);
     });
-    const bool dim = m_hero_focus || m_filter_focus;
+    const bool dim = m_hero_focus || m_filter_focus || m_rail_focus;
     DrawCover(painter, m_entries[i], r, dim ? 0.0 : EaseOut(m_focus[i]));
     if (dim && i == m_selected)
     {
@@ -9732,8 +9861,7 @@ void BigPictureWindow::DrawGrid(QPainter& painter)
     m_hint_margin = 56 * k;
     const bool resume = HasResume(sel);
     DrawHints(painter,
-              {{QStringLiteral("Control_Stick"), tr("Naviguer")},
-               {QStringLiteral("D-Pad-R"), m_hero_focus ? QString() : tr("Fiche du jeu")}},
+              {{QStringLiteral("Control_Stick"), tr("Naviguer")}},
               {{QStringLiteral("A"), m_hero_focus || m_filter_focus ? tr("Valider") :
                                      resume                        ? tr("Reprendre") :
                                                                      tr("Jouer")},
@@ -9773,7 +9901,7 @@ void BigPictureWindow::DrawLanding(QPainter& painter)
   for (int i = 0; i < static_cast<int>(cards.size()); ++i)
   {
     const QRectF r(x0, 128 * k + i * step, w, ch);
-    const bool on = i == m_land_index;
+    const bool on = i == m_land_index && !m_rail_focus;
     if (on)
     {
       painter.setPen(Qt::NoPen);
@@ -9833,102 +9961,164 @@ void BigPictureWindow::DrawLanding(QPainter& painter)
 
 void BigPictureWindow::DrawDisc(QPainter& painter, const Entry& e, const QPointF& c, qreal wii_r)
 {
+  // The disc stands upright and turns on itself, above its reflection, the way a disc is
+  // shown when it is inserted in a Wii.
   const qreal k = height() / 1080.0;
   const bool wii = IsWii(*e.game);
   const qreal r = wii ? wii_r : wii_r * 8.0 / 12.0;  // 12 cm and 8 cm discs
-  const qreal angle = std::fmod(m_time * 150.0, 360.0);
+  const qreal hole = r * 0.125, hub = r * 0.30;
 
-  // Soft shadow under the disc
-  {
-    const QPointF sc(c.x(), c.y() + wii_r + 22 * k);
-    painter.save();
-    painter.translate(sc);
-    painter.scale(1, 0.12);
-    QRadialGradient g(QPointF(0, 0), r);
-    g.setColorAt(0, QColor(0, 0, 0, 120));
-    g.setColorAt(1, QColor(0, 0, 0, 0));
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(g);
-    painter.drawEllipse(QPointF(0, 0), r, r);
-    painter.restore();
-  }
+  // It arrives from above, turning fast, then settles into a steady turn
+  const qreal age = std::max<qreal>(0, m_time - m_launch_start);
+  const qreal in = EaseOut(std::min<qreal>(1, age / 0.9));
+  const qreal angle = age * 2.6 + (1 - in) * (1 - in) * -9.0;
+  const qreal co = std::cos(angle);
+  const bool front = co >= 0;
+  const qreal sx = std::max<qreal>(0.035, std::abs(co));  // never thinner than its edge
 
-  painter.save();
-  painter.translate(c);
+  const qreal floor_y = c.y() + wii_r;                      // both sizes stand on the same floor
+  const qreal bob = std::sin(age * 1.7) * 3 * k;
+  const QPointF centre(c.x(), floor_y - r - 8 * k + bob - (1 - in) * 260 * k);
+
   const auto ring = [](qreal outer, qreal inner) {
     QPainterPath p;
     p.addEllipse(QPointF(0, 0), outer, outer);
     p.addEllipse(QPointF(0, 0), inner, inner);
     return p;  // odd-even fill: a ring
   };
-  const qreal hole = r * 0.125, hub = r * 0.30;
   const QPainterPath face = ring(r, hole);
   const QPainterPath label = ring(r * 0.962, hub);
 
-  painter.save();
-  painter.rotate(angle);
-  painter.setPen(Qt::NoPen);
-  painter.fillPath(face, QColor(232, 234, 240));  // clear plastic edge
-  if (wii)
+  QColor gc_top = AmbientFor(e);
+  if (!gc_top.isValid() || gc_top == SURFACE)
+    gc_top = QColor(72, 86, 152);
   {
-    painter.fillPath(label, QColor(92, 196, 244));
-  }
-  else
-  {
-    // GameCube: the game's colour on top, a black band below
-    QColor top = AmbientFor(e);
-    if (!top.isValid() || top == SURFACE)
-      top = QColor(72, 86, 152);
     float h, sat, l, al;
-    top.getHslF(&h, &sat, &l, &al);
-    top = QColor::fromHslF(h < 0 ? 0.64f : h, std::clamp(sat, 0.25f, 0.75f),
-                           std::clamp(l, 0.36f, 0.52f));
-    painter.fillPath(label, top);
+    gc_top.getHslF(&h, &sat, &l, &al);
+    gc_top = QColor::fromHslF(h < 0 ? 0.64f : h, std::clamp(sat, 0.25f, 0.75f),
+                              std::clamp(l, 0.36f, 0.52f));
+  }
+
+  // One side of the disc, drawn flat around (0, 0)
+  const auto draw_side = [&](QPainter& pt) {
+    pt.setPen(Qt::NoPen);
+    pt.fillPath(face, QColor(232, 234, 240));  // clear plastic edge
+    if (!front)
+    {
+      // Data side: silver, with the colours a disc throws back
+      QConicalGradient cg(QPointF(0, 0), 20 + angle * 14);
+      const QColor stops[] = {QColor(206, 210, 220), QColor(190, 222, 232), QColor(226, 214, 190),
+                              QColor(206, 210, 220), QColor(212, 196, 226), QColor(190, 226, 206),
+                              QColor(206, 210, 220)};
+      for (int i = 0; i < 7; ++i)
+        cg.setColorAt(i / 6.0, stops[i]);
+      pt.fillPath(label, cg);
+    }
+    else if (wii)
+    {
+      pt.fillPath(label, QColor(92, 196, 244));
+    }
+    else
+    {
+      // GameCube: the game's colour on top, a black band below
+      pt.fillPath(label, gc_top);
+      pt.save();
+      pt.setClipPath(label, Qt::IntersectClip);
+      pt.fillRect(QRectF(-r, r * 0.34, 2 * r, r), QColor(14, 14, 18));
+      pt.restore();
+    }
+    pt.fillPath(ring(hub, hole), QColor(238, 240, 246, 240));
+    pt.setBrush(Qt::NoBrush);
+    for (const qreal f : {1.0, 0.72, 0.52})
+    {
+      pt.setPen(QPen(QColor(178, 183, 198), std::max<qreal>(1, 1.4 * k)));
+      pt.drawEllipse(QPointF(0, 0), hub * f, hub * f);
+    }
+    if (front)
+    {
+      // The game's name and its code, printed on the disc
+      const QFont tf = Font(true, std::max(8, int(r * 0.105)), 700);
+      pt.setFont(tf);
+      pt.setPen(QColor(255, 255, 255, 240));
+      const qreal tw = r * 1.25;
+      pt.drawText(QRectF(-tw / 2, -r * 0.74, tw, r * 0.30), Qt::AlignCenter,
+                       QFontMetricsF(tf).elidedText(e.title, Qt::ElideRight, tw));
+      QFont idf = Font(false, std::max(7, int(r * 0.075)), 600);
+      idf.setLetterSpacing(QFont::AbsoluteSpacing, r * 0.02);
+      pt.setFont(idf);
+      pt.setPen(QColor(255, 255, 255, 215));
+      pt.drawText(QRectF(-r * 0.6, r * 0.50, r * 1.2, r * 0.24), Qt::AlignCenter,
+                       QString::fromStdString(e.game->GetGameID()));
+    }
+    // Light sliding across the surface as it turns
+    QLinearGradient light(-r, 0, r, 0);
+    const qreal pos = std::clamp<qreal>(0.5 + 0.5 * std::sin(angle), 0.08, 0.92);
+    light.setColorAt(0, QColor(255, 255, 255, 0));
+    light.setColorAt(pos, QColor(255, 255, 255, front ? 74 : 110));
+    light.setColorAt(1, QColor(255, 255, 255, 0));
+    pt.fillPath(face, light);
+    // Seen almost edge-on, the disc darkens
+    pt.fillPath(face, QColor(0, 0, 0, int(70 * (1 - sx))));
+    pt.setBrush(Qt::NoBrush);
+    pt.setPen(QPen(QColor(255, 255, 255, 100), std::max<qreal>(1, 1.5 * k)));
+    pt.drawEllipse(QPointF(0, 0), r, r);
+  };
+
+  painter.save();
+  painter.setOpacity(painter.opacity() * in);
+
+  // Light on the floor, and the shadow of the disc
+  {
+    QRadialGradient g(QPointF(0, 0), wii_r * 1.5);
+    g.setColorAt(0, WithAlpha(TEXT, 0.10));
+    g.setColorAt(1, WithAlpha(TEXT, 0));
     painter.save();
-    painter.setClipPath(label);
-    painter.fillRect(QRectF(-r, r * 0.34, 2 * r, r), QColor(14, 14, 18));
+    painter.translate(c.x(), floor_y + 6 * k);
+    painter.scale(1, 0.16);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(g);
+    painter.drawEllipse(QPointF(0, 0), wii_r * 1.5, wii_r * 1.5);
+    QRadialGradient sh(QPointF(0, 0), r);
+    sh.setColorAt(0, QColor(0, 0, 0, 150));
+    sh.setColorAt(1, QColor(0, 0, 0, 0));
+    painter.scale(std::max(0.25, sx), 0.6);
+    painter.setBrush(sh);
+    painter.drawEllipse(QPointF(0, 0), r, r);
     painter.restore();
   }
-  // Hub: clear plastic with its rings
-  painter.fillPath(ring(hub, hole), QColor(238, 240, 246, 240));
-  painter.setBrush(Qt::NoBrush);
-  for (const qreal f : {1.0, 0.72, 0.52})
-  {
-    painter.setPen(QPen(QColor(178, 183, 198), std::max<qreal>(1, 1.4 * k)));
-    painter.drawEllipse(QPointF(0, 0), hub * f, hub * f);
-  }
-  // The game's name and its code, printed on the disc
-  {
-    const QFont tf = Font(true, std::max(8, int(r * 0.105)), 700);
-    painter.setFont(tf);
-    painter.setPen(QColor(255, 255, 255, 240));
-    const qreal tw = r * 1.25;
-    painter.drawText(QRectF(-tw / 2, -r * 0.74, tw, r * 0.30), Qt::AlignCenter,
-                     QFontMetricsF(tf).elidedText(e.title, Qt::ElideRight, tw));
-    QFont idf = Font(false, std::max(7, int(r * 0.075)), 600);
-    idf.setLetterSpacing(QFont::AbsoluteSpacing, r * 0.02);
-    painter.setFont(idf);
-    painter.setPen(QColor(255, 255, 255, 215));
-    painter.drawText(QRectF(-r * 0.6, r * 0.50, r * 1.2, r * 0.24), Qt::AlignCenter,
-                     QString::fromStdString(e.game->GetGameID()));
-  }
-  painter.restore();
 
-  // Light on the surface: it stays in place while the disc turns
-  QConicalGradient sheen(QPointF(0, 0), 35);
-  sheen.setColorAt(0.00, QColor(255, 255, 255, 0));
-  sheen.setColorAt(0.06, QColor(255, 255, 255, 70));
-  sheen.setColorAt(0.13, QColor(255, 255, 255, 0));
-  sheen.setColorAt(0.50, QColor(255, 255, 255, 0));
-  sheen.setColorAt(0.56, QColor(255, 255, 255, 46));
-  sheen.setColorAt(0.63, QColor(255, 255, 255, 0));
-  sheen.setColorAt(1.00, QColor(255, 255, 255, 0));
-  painter.fillPath(face, sheen);
-  painter.setBrush(Qt::NoBrush);
-  painter.setPen(QPen(QColor(255, 255, 255, 90), std::max<qreal>(1, 1.5 * k)));
-  painter.drawEllipse(QPointF(0, 0), r, r);
-  painter.setPen(QPen(QColor(0, 0, 0, 60), std::max<qreal>(1, k)));
-  painter.drawEllipse(QPointF(0, 0), hole, hole);
+  // Reflection under the floor line, fading out
+  {
+    const qreal top = floor_y + 3 * k;
+    const QRectF area(c.x() - wii_r - 4, top, 2 * wii_r + 8, wii_r * 0.9);
+    QImage img(area.size().toSize(), QImage::Format_ARGB32_Premultiplied);
+    if (!img.isNull())
+    {
+      img.fill(Qt::transparent);
+      QPainter p(&img);
+      if (p.isActive())
+      {
+        p.setRenderHint(QPainter::Antialiasing);
+        p.save();
+        p.translate(area.width() / 2, (2 * floor_y + 6 * k - centre.y()) - top);
+        p.scale(sx, -1);
+        draw_side(p);
+        p.restore();
+        QLinearGradient fade(0, 0, 0, img.height());
+        fade.setColorAt(0, QColor(0, 0, 0, 105));
+        fade.setColorAt(0.75, QColor(0, 0, 0, 0));
+        fade.setColorAt(1, QColor(0, 0, 0, 0));
+        p.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+        p.fillRect(img.rect(), fade);
+        p.end();
+        painter.drawImage(area.topLeft(), img);
+      }
+    }
+  }
+
+  painter.translate(centre);
+  painter.scale(sx, 1);
+  draw_side(painter);
   painter.restore();
 }
 

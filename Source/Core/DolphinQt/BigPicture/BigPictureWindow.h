@@ -596,6 +596,9 @@ private:
   int m_filter = 0;             // library: 0 = every game, 1 = GameCube, 2 = Wii
   bool m_filter_focus = false;  // the row of filters has the focus
   bool m_home_all = false;      // nothing played yet: the home screen shows every game
+  bool m_rail_focus = false;    // the side bar has the focus (reached with Left)
+  bool CanEnterRail() const;
+  qreal m_launch_start = 0;     // when the loading screen appeared
   int m_land_index = 0;         // "Sauvegardes" / "Manettes": focused card
   int m_row_first = 0;          // home: first cover shown
   qreal m_row_scroll = 0;
