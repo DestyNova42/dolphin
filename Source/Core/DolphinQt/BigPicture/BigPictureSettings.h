@@ -178,6 +178,10 @@ BuildBigPictureGameExtras(const std::shared_ptr<Config::Layer>& layer, const std
 // "Portable" / "TV" presets, applied for the next game (current-run settings only).
 void ApplyBigPictureDisplayPreset(int screen_height);
 
+// Language of the controller mode: French (the texts of the source) or English.
+// Installs or removes the translator; returns true when the language changed.
+bool ApplyBigPictureLanguage();
+
 // Writes changed settings to disk.
 void SaveBigPictureSettings();
 

@@ -221,6 +221,14 @@ QColor WithAlpha(QColor c, qreal a);
 QColor Shifted(const QColor& c, qreal turn);
 bool IsWii(const UICommon::GameFile& game);
 
+// Dates follow the language of the controller mode
+QLocale UiLocale()
+{
+  return Settings::GetQSettings().value(QStringLiteral("bigpicture/lang"), 0).toInt() == 1 ?
+             QLocale(QLocale::English) :
+             QLocale();
+}
+
 qreal EaseOut(qreal t)
 {
   t = std::clamp<qreal>(t, 0, 1);
@@ -426,13 +434,13 @@ QString RegionName(DiscIO::Region region)
   switch (region)
   {
   case DiscIO::Region::NTSC_J:
-    return QStringLiteral("Japon");
+    return QCoreApplication::translate("BigPictureWindow", "Japon");
   case DiscIO::Region::NTSC_U:
-    return QStringLiteral("Amérique");
+    return QCoreApplication::translate("BigPictureWindow", "Amérique");
   case DiscIO::Region::PAL:
-    return QStringLiteral("Europe");
+    return QCoreApplication::translate("BigPictureWindow", "Europe");
   case DiscIO::Region::NTSC_K:
-    return QStringLiteral("Corée");
+    return QCoreApplication::translate("BigPictureWindow", "Corée");
   default:
     return QString();
   }
@@ -586,6 +594,8 @@ BigPictureWindow::BigPictureWindow(const GameListModel& model, QWidget* parent)
   };
   host.notify = [this](const QString& text) { Toast(text); };
   host.interface_changed = [this] { ApplyPreferences(); };
+  m_settings_host = host;
+  ApplyBigPictureLanguage();
   m_settings = BuildBigPictureSettings(host);
   m_quick_settings = BuildBigPictureQuickSettings();
 
@@ -708,6 +718,17 @@ void BigPictureWindow::ApplyTheme()
 
 void BigPictureWindow::ApplyPreferences()
 {
+  if (ApplyBigPictureLanguage())
+  {
+    // Every label of the settings was built in the other language: build them again, once
+    // the setting that is being changed has finished its work.
+    QTimer::singleShot(0, this, [this] {
+      m_settings = BuildBigPictureSettings(m_settings_host);
+      m_quick_settings = BuildBigPictureQuickSettings();
+      m_settings_cat = std::clamp(m_settings_cat, 0, std::max(0, int(m_settings.size()) - 1));
+      update();
+    });
+  }
   m_view = Prefs::GetView();
   m_effect = Prefs::GetEffect();
   m_transition = Prefs::GetTransition();
@@ -1465,34 +1486,56 @@ void BigPictureWindow::ToggleFavorite()
 
 void BigPictureWindow::HandleAction(Action action)
 {
-  // The side bar: Left from the first column gives it the focus, Up / Down change section.
+  // The side bar: Left from the first column, or B, gives it the focus; Up / Down move in it
+  // (the sections, then "classic interface" and "quit"); B there offers to quit.
   const bool rail_mode = m_mode == Mode::Library || m_mode == Mode::Stats ||
                          (m_mode == Mode::Gallery && !m_shot_view);
-  if (!rail_mode)
+  if (!rail_mode && m_mode != Mode::ConfirmQuit && m_mode != Mode::Menu)
     m_rail_focus = false;
-  if (m_rail_focus)
+  if (m_rail_focus && rail_mode)
   {
+    const int sections = static_cast<int>(Section::Count);
     switch (action)
     {
     case Action::Up:
     case Action::Down:
     {
-      const int n = static_cast<int>(Section::Count);
-      const int next = std::clamp(static_cast<int>(m_section) + (action == Action::Down ? 1 : -1), 0,
-                                  n - 1);
-      if (next != static_cast<int>(m_section))
+      const int next = std::clamp(m_rail_index + (action == Action::Down ? 1 : -1), 0, sections + 1);
+      if (next == m_rail_index)
+        return;
+      m_rail_index = next;
+      if (next < sections && next != static_cast<int>(m_section))
       {
         m_mode = Mode::Library;
         GoSection(static_cast<Section>(next), action == Action::Down ? 1 : -1);
         m_rail_focus = true;
       }
+      else
+      {
+        m_audio->Play(Sound::Move);
+      }
       return;
     }
     case Action::Right:
     case Action::Accept:
-    case Action::Back:
+      if (m_rail_index == sections && action == Action::Accept)
+      {
+        m_audio->Play(Sound::Confirm);
+        emit ClassicRequested();
+        return;
+      }
+      if (m_rail_index == sections + 1 && action == Action::Accept)
+      {
+        m_audio->Play(Sound::Confirm);
+        SetMode(Mode::ConfirmQuit);
+        return;
+      }
       m_rail_focus = false;
-      m_audio->Play(action == Action::Back ? Sound::Back : Sound::Move);
+      m_audio->Play(Sound::Move);
+      return;
+    case Action::Back:
+      m_audio->Play(Sound::Back);
+      SetMode(Mode::ConfirmQuit);
       return;
     case Action::Menu:
     case Action::PageUp:
@@ -1505,8 +1548,7 @@ void BigPictureWindow::HandleAction(Action action)
   }
   else if (action == Action::Left && rail_mode && CanEnterRail())
   {
-    m_rail_focus = true;
-    m_audio->Play(Sound::Move);
+    FocusRail();
     return;
   }
   // Captures and statistics are sections of the side bar: L / R still change section there.
@@ -1860,12 +1902,10 @@ void BigPictureWindow::HandleLibrary(Action action)
       m_hero_focus = false;
     else if (m_filter_focus && count > 0)
       m_filter_focus = false;
-    else if (!home)
-      GoSection(Section::Home, -1);
     else if (m_hero_focus)
       m_hero_focus = false;
     else
-      SetMode(Mode::ConfirmQuit);
+      FocusRail();
     break;
   default:
     break;
@@ -1936,7 +1976,7 @@ void BigPictureWindow::HandleSettings(Action action)
       }
       else
       {
-        GoSection(Section::Home, -1);
+        FocusRail();
       }
       break;
     case Action::Menu:
@@ -2097,10 +2137,32 @@ void BigPictureWindow::OpenPause()
   QFile::remove(PauseShotPath());
   Core::SaveScreenShot("bigpicture_pause");
   m_game_aspect = GameAspect();
-  QTimer::singleShot(150, this, [this] {
-    if (m_mode == Mode::Pause)
-      Core::SetState(Core::System::GetInstance(), Core::State::Paused);
-  });
+  // The capture is written by the next frame the game shows: the game is paused only once
+  // the file is there and complete (or after a moment, if no frame comes).
+  {
+    const int token = ++m_pause_token;
+    auto* poll = new QTimer(this);
+    poll->setInterval(25);
+    auto last_size = std::make_shared<qint64>(-1);
+    auto tries = std::make_shared<int>(0);
+    connect(poll, &QTimer::timeout, this, [this, poll, token, last_size, tries] {
+      if (m_mode != Mode::Pause || token != m_pause_token)
+      {
+        poll->deleteLater();
+        return;
+      }
+      const QFileInfo info(PauseShotPath());
+      const qint64 size = info.exists() ? info.size() : 0;
+      const bool ready = size > 0 && size == *last_size;
+      *last_size = size;
+      if (ready || ++*tries > 60)
+      {
+        poll->deleteLater();
+        Core::SetState(Core::System::GetInstance(), Core::State::Paused);
+      }
+    });
+    poll->start();
+  }
   (void)system;
   LoadSlotThumbs();
   m_mode = Mode::Pause;
@@ -2263,6 +2325,11 @@ void BigPictureWindow::Tick()
   const qreal dt = std::clamp((now - m_last_tick) / 1000.0, 0.0, 0.1);
   m_last_tick = now;
   m_time += dt;
+  // Captures and statistics are screens of their own: back from an overlay, show them again
+  if (m_mode == Mode::Library && m_section == Section::Shots)
+    m_mode = Mode::Gallery;
+  else if (m_mode == Mode::Library && m_section == Section::Stats)
+    m_mode = Mode::Stats;
 
   // Exponential smoothing, frame-rate independent.
   const auto approach = [dt](qreal& value, qreal target, qreal speed) {
@@ -3088,6 +3155,16 @@ void BigPictureWindow::DrawScene(QPainter& painter)
   {
     DrawLanding(painter);
   }
+  else if (m_section == Section::Shots)
+  {
+    DrawHeader(painter, tr("Captures"), QString());
+    DrawGallery(painter);
+  }
+  else if (m_section == Section::Stats)
+  {
+    DrawHeader(painter, tr("Statistiques"), QString());
+    DrawStats(painter);
+  }
   else if (m_section == Section::Home)
   {
     if (m_entries.empty())
@@ -3634,7 +3711,7 @@ void BigPictureWindow::DrawHero(QPainter& painter, const Entry& sel, qreal left,
       const QFont f1 = Font(false, int(22 * k), 600);
       const QFont f2 = Font(false, int(14 * k), 500);
       const QDateTime when = QFileInfo(ResumeStatePath(sel.game->GetGameID())).lastModified();
-      const QString sub = tr("Sauvegarde auto · %1").arg(QLocale().toString(when, QStringLiteral("d MMM, HH:mm")));
+      const QString sub = tr("Sauvegarde auto · %1").arg(UiLocale().toString(when, QStringLiteral("d MMM, HH:mm")));
       const qreal tw = std::max(QFontMetricsF(f1).horizontalAdvance(tr("Reprendre")),
                                 QFontMetricsF(f2).horizontalAdvance(sub));
       w = 10 * k + 84 * k + 12 * k + 36 * k + 12 * k + tw + 26 * k;
@@ -4047,7 +4124,7 @@ void BigPictureWindow::DrawList(QPainter& painter)
                {QStringLiteral("C-Stick"), tr("Rapide")}},
               {{QStringLiteral("A"), HasResume(*sel) ? tr("Reprendre") : tr("Jouer")},
                {QStringLiteral("Y"), tr("Favori")},
-               {QStringLiteral("B"), tr("Accueil")},
+               {QStringLiteral("B"), tr("Sections")},
                {QStringLiteral("Start-Pause"), tr("Menu")}});
   }
 }
@@ -4355,7 +4432,7 @@ void BigPictureWindow::DrawSettings(QPainter& painter, qreal top)
                 {{QStringLiteral("D-Pad-U"), QString()},
                  {QStringLiteral("D-Pad-D"), tr("Catégorie")}},
                 {{QStringLiteral("A"), tr("Ouvrir")},
-                 {QStringLiteral("B"), rail ? tr("Accueil") : tr("Retour")}});
+                 {QStringLiteral("B"), rail ? tr("Sections") : tr("Retour")}});
     }
   }
 }
@@ -4765,11 +4842,11 @@ void BigPictureWindow::DrawSetup(QPainter& painter)
   painter.setFont(prompt_font);
   painter.setPen(TEXT);
   painter.drawText(QRectF(0, 634 * k, width(), 80 * k), Qt::AlignCenter,
-                   QString::fromUtf8(step.prompt));
+                   tr(step.prompt));
   painter.setFont(Font(false, int(22 * k), 400));
   painter.setPen(TEXT_SOFT);
   painter.drawText(QRectF(0, 724 * k, width(), 36 * k), Qt::AlignCenter,
-                   QString::fromUtf8(step.help));
+                   tr(step.help));
 
   // Progress dots
   const qreal dot = 14 * k;
@@ -6764,9 +6841,13 @@ void BigPictureWindow::SaveResume()
   auto& system = Core::System::GetInstance();
   // The game is paused: the state is taken now and written in the background.
   State::SaveAs(system, ResumeStatePath(id).toStdString());
+  // (without a new capture, the previous picture is better than none)
   const QString shot = ResumeShotPath(id);
-  QFile::remove(shot);
-  QFile::copy(PauseShotPath(), shot);
+  if (QFileInfo(PauseShotPath()).size() > 0)
+  {
+    QFile::remove(shot);
+    QFile::copy(PauseShotPath(), shot);
+  }
   Settings::GetQSettings().setValue(
       QStringLiteral("bigpicture/resume_disc/") + QString::fromStdString(id), m_disc);
   m_resume_known.clear();
@@ -6853,7 +6934,7 @@ void BigPictureWindow::DrawResumeCard(QPainter& painter, const Entry& sel, const
   const qint64 days = when.date().daysTo(QDate::currentDate());
   const QString day = days == 0 ? tr("Aujourd'hui") :
                       days == 1 ? tr("Hier") :
-                                  QLocale().toString(when.date(), QStringLiteral("d MMMM"));
+                                  UiLocale().toString(when.date(), QStringLiteral("d MMMM"));
   painter.setFont(Font(false, int(17 * k), 500));
   painter.setPen(QColor(232, 200, 168));
   painter.drawText(QRectF(r.left() + 28 * k, r.bottom() - 52 * k, r.width() - 56 * k, 28 * k),
@@ -8145,8 +8226,7 @@ void BigPictureWindow::HandleGallery(Action action)
       m_shot_view = false;
       break;
     }
-    m_mode = Mode::Library;
-    GoSection(Section::Home, -1);
+    FocusRail();
     break;
   default:
     break;
@@ -8186,7 +8266,7 @@ void BigPictureWindow::DrawGallery(QPainter& painter)
     painter.setPen(TEXT_SOFT);
     painter.drawText(QRectF(80 * k, 78 * k, width() - 160 * k, 30 * k), Qt::AlignVCenter,
                      tr("%1   ·   %2 / %3")
-                         .arg(QLocale().toString(QFileInfo(path).lastModified(),
+                         .arg(UiLocale().toString(QFileInfo(path).lastModified(),
                                                  QStringLiteral("d MMMM yyyy, HH:mm")))
                          .arg(m_shot_index + 1)
                          .arg(count));
@@ -8345,11 +8425,7 @@ void BigPictureWindow::OpenStats()
 void BigPictureWindow::HandleStats(Action action)
 {
   if (action == Action::Back || action == Action::Menu || action == Action::Accept)
-  {
-    m_audio->Play(Sound::Back);
-    m_mode = Mode::Library;
-    GoSection(Section::Home, -1);
-  }
+    FocusRail();
 }
 
 void BigPictureWindow::DrawStats(QPainter& painter)
@@ -8438,7 +8514,7 @@ void BigPictureWindow::DrawStats(QPainter& painter)
       }
       const QString right = side == 0 ?
                                 duration(value) :
-                                QLocale().toString(QDateTime::fromSecsSinceEpoch(value),
+                                UiLocale().toString(QDateTime::fromSecsSinceEpoch(value),
                                                    QStringLiteral("d MMM, HH:mm"));
       painter.setFont(Font(false, int(20 * k), 500));
       const qreal rw = QFontMetricsF(painter.font()).horizontalAdvance(right) + 24 * k;
@@ -8730,6 +8806,13 @@ void BigPictureWindow::GoSection(Section section, int dir)
     OpenStats();
 }
 
+void BigPictureWindow::FocusRail()
+{
+  m_rail_focus = true;
+  m_rail_index = static_cast<int>(m_section);
+  m_audio->Play(Sound::Move);
+}
+
 bool BigPictureWindow::CanEnterRail() const
 {
   if (m_mode == Mode::Stats)
@@ -8813,8 +8896,7 @@ void BigPictureWindow::HandleLanding(Action action)
     ActivateLanding(m_land_index);
     break;
   case Action::Back:
-    m_audio->Play(Sound::Back);
-    GoSection(Section::Home, -1);
+    FocusRail();
     break;
   default:
     break;
@@ -9030,9 +9112,10 @@ void BigPictureWindow::DrawRail(QPainter& painter)
   if (std::abs(target - m_rail_y) < 0.5)
     m_rail_y = target;
   painter.setPen(Qt::NoPen);
+  const bool on_section = m_rail_focus && m_rail_index < count;
   painter.setBrush(m_rail_focus ? TEXT : WithAlpha(TEXT, 0.88));
   painter.drawRoundedRect(QRectF(x, m_rail_y, iw, ih), 14 * k, 14 * k);
-  if (m_rail_focus)
+  if (on_section)
   {
     const qreal pulse = 0.75 + 0.25 * std::sin(m_time * 3.2);
     painter.setBrush(Qt::NoBrush);
@@ -9076,7 +9159,7 @@ void BigPictureWindow::DrawRail(QPainter& painter)
   }
 
   // Bottom: what the Start menu holds, and how to change section
-  const qreal by = height() - 196 * k;
+  const qreal by = height() - 200 * k;
   painter.fillRect(QRectF(28 * k, by, w - 56 * k, std::max<qreal>(1, k)), LINE);
   const struct
   {
@@ -9086,11 +9169,23 @@ void BigPictureWindow::DrawRail(QPainter& painter)
   } extra[] = {{G_MONITOR, tr("Interface classique"), 2}, {G_POWER, tr("Quitter Dolphin"), 3}};
   for (int i = 0; i < 2; ++i)
   {
-    const QRectF r(x, by + 12 * k + i * 48 * k, iw, 46 * k);
+    const QRectF r(x, by + 12 * k + i * 50 * k, iw, 46 * k);
+    const bool on = m_rail_focus && m_rail_index == count + i;
+    if (on)
+    {
+      painter.setPen(Qt::NoPen);
+      painter.setBrush(TEXT);
+      painter.drawRoundedRect(r, 12 * k, 12 * k);
+      const qreal pulse = 0.75 + 0.25 * std::sin(m_time * 3.2);
+      painter.setBrush(Qt::NoBrush);
+      painter.setPen(QPen(WithAlpha(ACCENT_SOFT, pulse), 3.5 * k));
+      painter.drawRoundedRect(r.adjusted(-5 * k, -5 * k, 5 * k, 5 * k), 16 * k, 16 * k);
+    }
     DrawGlyph(painter, extra[i].glyph,
-              QRectF(r.left() + 15 * k, r.center().y() - 11 * k, 22 * k, 22 * k), TEXT_DIM);
-    painter.setFont(Font(false, int(16 * k), 500));
-    painter.setPen(TEXT_SOFT);
+              QRectF(r.left() + 15 * k, r.center().y() - 11 * k, 22 * k, 22 * k),
+              on ? BG : TEXT_DIM);
+    painter.setFont(Font(false, int(16 * k), on ? 700 : 500));
+    painter.setPen(on ? BG : TEXT_SOFT);
     painter.drawText(QRectF(r.left() + 52 * k, r.top(), iw - 56 * k, r.height()), Qt::AlignVCenter,
                      extra[i].text);
     if (clickable)
@@ -9102,15 +9197,12 @@ void BigPictureWindow::DrawRail(QPainter& painter)
       });
     }
   }
-  const qreal hy = height() - 62 * k;
-  DrawIcon(painter, m_rail_focus ? QStringLiteral("D-Pad-U") : QStringLiteral("D-Pad-L"),
-           QRectF(x + 10 * k, hy - 18 * k, 36 * k, 36 * k));
-  if (m_rail_focus)
-    DrawIcon(painter, QStringLiteral("D-Pad-D"), QRectF(x + 48 * k, hy - 18 * k, 36 * k, 36 * k));
+  const qreal hy = height() - 58 * k;
+  DrawIcon(painter, QStringLiteral("B"), QRectF(x + 10 * k, hy - 17 * k, 34 * k, 34 * k));
   painter.setFont(Font(false, int(15 * k), 400));
   painter.setPen(TEXT_DIM);
-  painter.drawText(QRectF(x + (m_rail_focus ? 94 : 56) * k, hy - 17 * k, iw - 60 * k, 34 * k),
-                   Qt::AlignVCenter, m_rail_focus ? tr("Changer") : tr("Sections"));
+  painter.drawText(QRectF(x + 54 * k, hy - 17 * k, iw - 54 * k, 34 * k), Qt::AlignVCenter,
+                   m_rail_focus ? tr("Quitter") : tr("Sections"));
 }
 
 void BigPictureWindow::DrawHeader(QPainter& painter, const QString& title, const QString& sub)
@@ -9342,7 +9434,7 @@ void BigPictureWindow::DrawHome(QPainter& painter)
       const qint64 days = when.date().daysTo(QDate::currentDate());
       const QString day = days == 0 ? tr("Aujourd'hui") :
                           days == 1 ? tr("Hier") :
-                                      QLocale().toString(when.date(), QStringLiteral("d MMMM"));
+                                      UiLocale().toString(when.date(), QStringLiteral("d MMMM"));
       painter.setFont(Font(false, int(17 * k), 500));
       painter.setPen(QColor(228, 226, 245));
       painter.drawText(strip.adjusted(18 * k, 0, -18 * k, 0), Qt::AlignVCenter,
@@ -9649,7 +9741,7 @@ void BigPictureWindow::DrawGrid(QPainter& painter)
     painter.drawText(QRectF(0, height() / 2.0, width(), 44 * k), Qt::AlignCenter, help);
     m_hint_margin = 56 * k;
     DrawHints(painter, {{QStringLiteral("D-Pad-L"), tr("Sections")}},
-              {{QStringLiteral("B"), tr("Accueil")}, {QStringLiteral("Start-Pause"), tr("Menu")}});
+              {{QStringLiteral("B"), tr("Sections")}, {QStringLiteral("Start-Pause"), tr("Menu")}});
     return;
   }
 
@@ -9757,7 +9849,7 @@ void BigPictureWindow::DrawGrid(QPainter& painter)
       painter.drawText(QRectF(ir.left() + 12 * k, ir.bottom() - 34 * k, ir.width() - 24 * k, 34 * k),
                        Qt::AlignVCenter,
                        tr("Sauvegarde auto · %1")
-                           .arg(QLocale().toString(when, QStringLiteral("d MMM, HH:mm"))));
+                           .arg(UiLocale().toString(when, QStringLiteral("d MMM, HH:mm"))));
     }
     painter.restore();
     for (size_t i = 0; i < buttons.size(); ++i)
@@ -9865,7 +9957,7 @@ void BigPictureWindow::DrawGrid(QPainter& painter)
               {{QStringLiteral("A"), m_hero_focus || m_filter_focus ? tr("Valider") :
                                      resume                        ? tr("Reprendre") :
                                                                      tr("Jouer")},
-               {QStringLiteral("B"), tr("Accueil")},
+               {QStringLiteral("B"), tr("Sections")},
                {QStringLiteral("X"), tr("Réglages du jeu")},
                {QStringLiteral("Y"), tr("Favori")},
                {QStringLiteral("Start-Pause"), tr("Menu")}});
@@ -9952,7 +10044,7 @@ void BigPictureWindow::DrawLanding(QPainter& painter)
     DrawHints(painter,
               {{QStringLiteral("D-Pad-U"), QString()}, {QStringLiteral("D-Pad-D"), tr("Choisir")}},
               {{QStringLiteral("A"), tr("Ouvrir")},
-               {QStringLiteral("B"), tr("Accueil")},
+               {QStringLiteral("B"), tr("Sections")},
                {QStringLiteral("Start-Pause"), tr("Menu")}});
   }
 }
@@ -9961,24 +10053,26 @@ void BigPictureWindow::DrawLanding(QPainter& painter)
 
 void BigPictureWindow::DrawDisc(QPainter& painter, const Entry& e, const QPointF& c, qreal wii_r)
 {
-  // The disc stands upright and turns on itself, above its reflection, the way a disc is
-  // shown when it is inserted in a Wii.
+  // The disc faces the screen and spins, slowly at first then faster and faster, the way a
+  // disc starts up in a console.
   const qreal k = height() / 1080.0;
   const bool wii = IsWii(*e.game);
   const qreal r = wii ? wii_r : wii_r * 8.0 / 12.0;  // 12 cm and 8 cm discs
   const qreal hole = r * 0.125, hub = r * 0.30;
 
-  // It arrives from above, turning fast, then settles into a steady turn
   const qreal age = std::max<qreal>(0, m_time - m_launch_start);
-  const qreal in = EaseOut(std::min<qreal>(1, age / 0.9));
-  const qreal angle = age * 2.6 + (1 - in) * (1 - in) * -9.0;
-  const qreal co = std::cos(angle);
-  const bool front = co >= 0;
-  const qreal sx = std::max<qreal>(0.035, std::abs(co));  // never thinner than its edge
+  const qreal in = EaseOut(std::min<qreal>(1, age / 0.5));
+  // Speed (degrees per second): 40 at the start, +130 every second, up to 1500
+  constexpr qreal V0 = 40, ACC = 130, VMAX = 1500;
+  const qreal t_max = (VMAX - V0) / ACC;
+  const qreal ta = std::min(age, t_max);
+  const qreal speed = V0 + ACC * ta;
+  const qreal angle = V0 * ta + 0.5 * ACC * ta * ta + std::max<qreal>(0, age - t_max) * VMAX;
+  const bool front = true;
+  const qreal sx = 1.0;
 
-  const qreal floor_y = c.y() + wii_r;                      // both sizes stand on the same floor
-  const qreal bob = std::sin(age * 1.7) * 3 * k;
-  const QPointF centre(c.x(), floor_y - r - 8 * k + bob - (1 - in) * 260 * k);
+  const qreal floor_y = c.y() + wii_r;  // both sizes stand on the same floor
+  const QPointF centre(c.x(), floor_y - r - 8 * k);
 
   const auto ring = [](qreal outer, qreal inner) {
     QPainterPath p;
@@ -10000,7 +10094,9 @@ void BigPictureWindow::DrawDisc(QPainter& painter, const Entry& e, const QPointF
   }
 
   // One side of the disc, drawn flat around (0, 0)
-  const auto draw_side = [&](QPainter& pt) {
+  const auto draw_once = [&](QPainter& pt, qreal turn) {
+    pt.save();
+    pt.rotate(turn);
     pt.setPen(Qt::NoPen);
     pt.fillPath(face, QColor(232, 234, 240));  // clear plastic edge
     if (!front)
@@ -10050,15 +10146,31 @@ void BigPictureWindow::DrawDisc(QPainter& painter, const Entry& e, const QPointF
       pt.drawText(QRectF(-r * 0.6, r * 0.50, r * 1.2, r * 0.24), Qt::AlignCenter,
                        QString::fromStdString(e.game->GetGameID()));
     }
-    // Light sliding across the surface as it turns
-    QLinearGradient light(-r, 0, r, 0);
-    const qreal pos = std::clamp<qreal>(0.5 + 0.5 * std::sin(angle), 0.08, 0.92);
-    light.setColorAt(0, QColor(255, 255, 255, 0));
-    light.setColorAt(pos, QColor(255, 255, 255, front ? 74 : 110));
-    light.setColorAt(1, QColor(255, 255, 255, 0));
-    pt.fillPath(face, light);
-    // Seen almost edge-on, the disc darkens
-    pt.fillPath(face, QColor(0, 0, 0, int(70 * (1 - sx))));
+    pt.restore();
+  };
+  const auto draw_side = [&](QPainter& pt) {
+    // What does not turn with the disc: at speed, the print smears into rings
+    const qreal blur = std::clamp<qreal>((speed - 250) / 700, 0, 1);
+    const qreal base = std::fmod(angle, 360.0);
+    const int ghosts = blur > 0.02 ? 4 : 0;
+    const qreal op = pt.opacity();
+    draw_once(pt, base);
+    for (int g = 1; g <= ghosts; ++g)
+    {
+      pt.setOpacity(op * blur / (g + 1));
+      draw_once(pt, base - g * speed * 0.011);
+    }
+    pt.setOpacity(op);
+    // Light on the surface: it stays in place while the disc turns
+    QConicalGradient sheen(QPointF(0, 0), 35);
+    sheen.setColorAt(0.00, QColor(255, 255, 255, 0));
+    sheen.setColorAt(0.06, QColor(255, 255, 255, 70));
+    sheen.setColorAt(0.13, QColor(255, 255, 255, 0));
+    sheen.setColorAt(0.50, QColor(255, 255, 255, 0));
+    sheen.setColorAt(0.56, QColor(255, 255, 255, 46));
+    sheen.setColorAt(0.63, QColor(255, 255, 255, 0));
+    sheen.setColorAt(1.00, QColor(255, 255, 255, 0));
+    pt.fillPath(face, sheen);
     pt.setBrush(Qt::NoBrush);
     pt.setPen(QPen(QColor(255, 255, 255, 100), std::max<qreal>(1, 1.5 * k)));
     pt.drawEllipse(QPointF(0, 0), r, r);

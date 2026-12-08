@@ -596,6 +596,10 @@ private:
   int m_filter = 0;             // library: 0 = every game, 1 = GameCube, 2 = Wii
   bool m_filter_focus = false;  // the row of filters has the focus
   bool m_home_all = false;      // nothing played yet: the home screen shows every game
+  int m_rail_index = 0;         // 0-7: sections, 8: classic interface, 9: quit
+  void FocusRail();
+  int m_pause_token = 0;        // one capture wait per opening of the pause menu
+  BigPictureSettingsHost m_settings_host;
   bool m_rail_focus = false;    // the side bar has the focus (reached with Left)
   bool CanEnterRail() const;
   qreal m_launch_start = 0;     // when the loading screen appeared

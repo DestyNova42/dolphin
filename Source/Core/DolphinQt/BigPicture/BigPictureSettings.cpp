@@ -12,7 +12,11 @@
 #include <string>
 #include <utility>
 
+#include <cstring>
+
 #include <QCoreApplication>
+#include <QHash>
+#include <QTranslator>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -70,6 +74,52 @@
 #include "VideoCommon/VideoConfig.h"
 
 using Item = BigPictureSettingItem;
+
+// ---------------------------------------------------------------- language
+
+#include "DolphinQt/BigPicture/BigPictureEnglish.h"
+
+namespace
+{
+// The controller mode is written in French; this translator gives the English texts.
+class EnglishTranslator final : public QTranslator
+{
+public:
+  EnglishTranslator()
+  {
+    for (const auto& pair : BIG_PICTURE_ENGLISH)
+      m_map.insert(QByteArray(pair.fr), QString::fromUtf8(pair.en));
+  }
+  QString translate(const char*, const char* source, const char*, int) const override
+  {
+    if (!source)
+      return QString();
+    return m_map.value(QByteArray::fromRawData(source, static_cast<qsizetype>(std::strlen(source))));
+  }
+  bool isEmpty() const override { return false; }
+
+private:
+  QHash<QByteArray, QString> m_map;
+};
+}  // namespace
+
+bool ApplyBigPictureLanguage()
+{
+  static EnglishTranslator* s_translator = nullptr;
+  static bool s_installed = false;
+  const bool english =
+      Settings::GetQSettings().value(QStringLiteral("bigpicture/lang"), 0).toInt() == 1;
+  if (english == s_installed)
+    return false;
+  if (!s_translator)
+    s_translator = new EnglishTranslator;
+  if (english)
+    QCoreApplication::installTranslator(s_translator);
+  else
+    QCoreApplication::removeTranslator(s_translator);
+  s_installed = english;
+  return true;
+}
 
 namespace
 {
@@ -302,7 +352,8 @@ static std::vector<BigPictureSettingCategory> Regroup(std::vector<BigPictureSett
   };
   const std::vector<Group> groups = {
       {"Interface",
-       {{"Mode manette", "Affichage des jeux"},
+       {{"Mode manette", "Langue de l'interface"},
+        {"Mode manette", "Affichage des jeux"},
         {"Mode manette", "Trier les jeux"},
         {"Mode manette", "Thème de couleur"},
         {"Mode manette", "Icônes des boutons"},
@@ -426,6 +477,10 @@ std::vector<BigPictureSettingCategory> BuildBigPictureSettings(const BigPictureS
   // ---- Controller mode
   {
     BigPictureSettingCategory c{Tr("Mode manette"), {}};
+    c.items.push_back(PrefChoice(Tr("Langue de l'interface"),
+                                 Tr("La langue du mode manette."),
+                                 QStringLiteral("bigpicture/lang"),
+                                 {QStringLiteral("Français"), QStringLiteral("English")}, 0, changed));
     c.items.push_back(PrefChoice(Tr("Affichage des jeux"),
                                  Tr("Jaquettes en rangée, ou liste avec les bannières des jeux."),
                                  QStringLiteral("bigpicture/view"),

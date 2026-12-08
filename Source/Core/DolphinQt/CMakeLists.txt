@@ -43,6 +43,7 @@ add_executable(dolphin-emu
   BigPicture/BigPictureDisplay.h
   BigPicture/BigPictureDriver.cpp
   BigPicture/BigPictureDriver.h
+  BigPicture/BigPictureEnglish.h
   BigPicture/BigPictureSettings.cpp
   BigPicture/BigPictureSettings.h
   BigPicture/BigPictureSync.cpp
