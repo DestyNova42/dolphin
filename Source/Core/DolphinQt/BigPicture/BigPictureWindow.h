@@ -596,6 +596,31 @@ private:
   int m_filter = 0;             // library: 0 = every game, 1 = GameCube, 2 = Wii
   bool m_filter_focus = false;  // the row of filters has the focus
   bool m_home_all = false;      // nothing played yet: the home screen shows every game
+  // ---- cross-bar interface ("XMB" style): categories on a line, their items in a column
+  bool m_xmb = false;
+  int m_xmb_col = 5;
+  std::array<int, 9> m_xmb_index{};
+  qreal m_xmb_x = 5;            // animated column
+  qreal m_xmb_y = 0;            // animated item
+  qreal m_xmb_col_t = 1;        // items fading in after a change of column
+  bool m_xmb_settings = false;  // the settings screen opened from the bar
+  bool m_xmb_options = false;   // side panel of a game's actions
+  qreal m_xmb_options_t = 0;
+  QString m_xmb_family;         // font found in <user>/BigPicture/Fonts
+  bool m_xmb_started = false;   // the first column was chosen
+  struct XmbItem
+  {
+    int glyph;
+    QString title, sub;
+  };
+  std::vector<XmbItem> XmbItems(int col) const;
+  void XmbApplyColumn();
+  void XmbActivate(int index);
+  void XmbReturn();
+  void HandleXmb(Action action);
+  void DrawXmb(QPainter& painter);
+  void DrawXmbBackground(QPainter& painter);
+  QString XmbGameSub(const Entry& entry) const;
   int m_rail_index = 0;         // 0-7: sections, 8: classic interface, 9: quit
   void FocusRail();
   int m_pause_token = 0;        // one capture wait per opening of the pause menu
@@ -630,7 +655,8 @@ private:
   void DrawCover(QPainter& painter, const Entry& entry, const QRectF& rect, qreal focus);
   void DrawAction(QPainter& painter, const QRectF& rect, const QString& icon, const QString& label,
                   bool primary, bool focused);
-  void DrawGlyph(QPainter& painter, int glyph, const QRectF& rect, const QColor& color);
+  void DrawGlyph(QPainter& painter, int glyph, const QRectF& rect, const QColor& color,
+                 qreal stroke = 1.8);
   void DrawDisc(QPainter& painter, const Entry& entry, const QPointF& centre, qreal wii_radius);
   void DrawMemoryCard(QPainter& painter, const QRectF& card, const QString& name, bool active);
   void DrawHome(QPainter& painter);

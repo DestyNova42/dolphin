@@ -280,6 +280,10 @@ static int Pref(const char* key, int def)
 {
   return Settings::GetQSettings().value(QString::fromLatin1(key), def).toInt();
 }
+bool XmbLayout()
+{
+  return Pref("bigpicture/layout", 0) == 1;
+}
 View GetView()
 {
   return static_cast<View>(std::clamp(Pref("bigpicture/view", 0), 0, 1));
@@ -353,6 +357,7 @@ static std::vector<BigPictureSettingCategory> Regroup(std::vector<BigPictureSett
   const std::vector<Group> groups = {
       {"Interface",
        {{"Mode manette", "Langue de l'interface"},
+        {"Mode manette", "Style de l'interface"},
         {"Mode manette", "Affichage des jeux"},
         {"Mode manette", "Trier les jeux"},
         {"Mode manette", "Thème de couleur"},
@@ -481,6 +486,13 @@ std::vector<BigPictureSettingCategory> BuildBigPictureSettings(const BigPictureS
                                  Tr("La langue du mode manette."),
                                  QStringLiteral("bigpicture/lang"),
                                  {QStringLiteral("Français"), QStringLiteral("English")}, 0, changed));
+    c.items.push_back(PrefChoice(
+        Tr("Style de l'interface"),
+        Tr("Barre latérale : les sections à gauche, les jeux en grille. Barre croisée : les "
+           "catégories sur une ligne, leur contenu en colonne dessous. Pour la barre croisée, une "
+           "police posée dans <dossier utilisateur>/BigPicture/Fonts est utilisée."),
+        QStringLiteral("bigpicture/layout"), {Tr("Barre latérale"), Tr("Barre croisée")}, 0,
+        changed));
     c.items.push_back(PrefChoice(Tr("Affichage des jeux"),
                                  Tr("Jaquettes en rangée, ou liste avec les bannières des jeux."),
                                  QStringLiteral("bigpicture/view"),

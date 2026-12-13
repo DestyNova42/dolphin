@@ -215,6 +215,8 @@ enum Glyph
   G_EXIT,
   G_PLAYERS,
   G_LINK,
+  G_CLOCK,
+  G_CUBE,
 };
 
 QColor WithAlpha(QColor c, qreal a);
@@ -595,6 +597,19 @@ BigPictureWindow::BigPictureWindow(const GameListModel& model, QWidget* parent)
   host.notify = [this](const QString& text) { Toast(text); };
   host.interface_changed = [this] { ApplyPreferences(); };
   m_settings_host = host;
+  {
+    // A font of the user's own for the cross-bar interface (not shipped with Dolphin)
+    QDirIterator fonts(QString::fromStdString(File::GetUserPath(D_USER_IDX)) +
+                           QStringLiteral("BigPicture/Fonts"),
+                       {QStringLiteral("*.ttf"), QStringLiteral("*.otf")}, QDir::Files);
+    while (fonts.hasNext() && m_xmb_family.isEmpty())
+    {
+      const int id = QFontDatabase::addApplicationFont(fonts.next());
+      const QStringList families = id >= 0 ? QFontDatabase::applicationFontFamilies(id) : QStringList();
+      if (!families.isEmpty())
+        m_xmb_family = families.first();
+    }
+  }
   ApplyBigPictureLanguage();
   m_settings = BuildBigPictureSettings(host);
   m_quick_settings = BuildBigPictureQuickSettings();
@@ -718,6 +733,33 @@ void BigPictureWindow::ApplyTheme()
 
 void BigPictureWindow::ApplyPreferences()
 {
+  if (const bool xmb = Prefs::XmbLayout(); xmb != m_xmb)
+  {
+    // The other interface, from where we are (normally the settings)
+    const bool in_settings =
+        m_mode == Mode::Library && (m_xmb ? m_xmb_settings : m_section == Section::Settings);
+    m_xmb = xmb;
+    m_rail_focus = false;
+    m_hero_focus = false;
+    m_filter_focus = false;
+    m_xmb_options = false;
+    if (xmb)
+    {
+      m_xmb_settings = in_settings;
+      m_section = Section::Home;
+      if (!in_settings)
+        XmbApplyColumn();
+    }
+    else
+    {
+      m_xmb_settings = false;
+      m_filter = 0;
+      m_section = in_settings ? Section::Settings : Section::Home;
+      m_tab = in_settings ? Tab::Settings : Tab::Recent;
+      m_rail_y = -1;
+      ApplyTab();
+    }
+  }
   if (ApplyBigPictureLanguage())
   {
     // Every label of the settings was built in the other language: build them again, once
@@ -985,7 +1027,7 @@ void BigPictureWindow::ApplyTab()
     break;
   case Tab::Recent:
   {
-    if (settings.value(QStringLiteral("bigpicture/sort_home"), 1).toInt() != 1)
+    if (!m_xmb && settings.value(QStringLiteral("bigpicture/sort_home"), 1).toInt() != 1)
     {
       // Home sorted by name or by time played: every game
       m_entries = m_all;
@@ -1005,6 +1047,7 @@ void BigPictureWindow::ApplyTab()
       m_entries.push_back(std::move(e));
     // Home: the games played, most recent first, then the others
     m_home_all = m_entries.empty();
+    if (!m_xmb)
     {
       QSet<QString> seen;
       for (const Entry& e : m_entries)
@@ -1022,7 +1065,9 @@ void BigPictureWindow::ApplyTab()
   }
 
   // Sorting (not the "Recent" tab, which is already by date)
-  const int sort = m_tab == Tab::Recent ?
+  const int sort = m_tab == Tab::Recent && m_xmb ?
+                       0 :
+                   m_tab == Tab::Recent ?
                        (settings.value(QStringLiteral("bigpicture/sort_home"), 1).toInt() == 2 ? 2 : 0) :
                        settings.value(QStringLiteral("bigpicture/sort"), 0).toInt();
   if (sort != 0)
@@ -1057,7 +1102,7 @@ void BigPictureWindow::ApplyTab()
   m_row_scroll = m_row_first;
   m_grid_first = std::max(0, m_selected / 6 - 1);
   m_grid_scroll = m_grid_first;
-  if (m_entries.empty() && m_section == Section::Library)
+  if (m_entries.empty() && m_section == Section::Library && !m_xmb)
     m_filter_focus = true;
   else if (m_entries.empty())
     m_filter_focus = false;
@@ -1240,14 +1285,15 @@ void BigPictureWindow::PollController()
   const qint64 now = m_clock.elapsed();
 
   // C-stick in the library: jump by letter (or by 10 games when not sorted by name)
-  if (m_mode == Mode::Library && !m_entries.empty() && !m_filter_focus &&
+  if (m_mode == Mode::Library && !m_entries.empty() && !m_filter_focus && !m_xmb_settings &&
+      !m_xmb_options && (!m_xmb || m_xmb_col >= 5) &&
       (m_section == Section::Home || m_section == Section::Library ||
        m_section == Section::Favorites))
   {
     const int cx = static_cast<int>(pad.substickX) - GCPadStatus::C_STICK_CENTER_X;
     const int cy = static_cast<int>(pad.substickY) - GCPadStatus::C_STICK_CENTER_Y;
     const bool list = m_view == Prefs::View::List && m_section != Section::Home;
-    const int v = m_section != Section::Home || list ? -cy : cx;  // grid, list: down = forward
+    const int v = m_xmb || m_section != Section::Home || list ? -cy : cx;  // grid, list: down = forward
     const int dir = v > STICK_THRESHOLD ? 1 : v < -STICK_THRESHOLD ? -1 : 0;
     if (dir != 0 && (m_jump_dir != dir || now - m_jump_last > 260))
     {
@@ -1448,6 +1494,10 @@ void BigPictureWindow::keyPressEvent(QKeyEvent* event)
   case Qt::Key_S:
     once(Action::Sort);
     break;
+  case Qt::Key_O:
+  case Qt::Key_X:
+    once(Action::Options);
+    break;
   default:
     QWidget::keyPressEvent(event);
   }
@@ -1488,8 +1538,8 @@ void BigPictureWindow::HandleAction(Action action)
 {
   // The side bar: Left from the first column, or B, gives it the focus; Up / Down move in it
   // (the sections, then "classic interface" and "quit"); B there offers to quit.
-  const bool rail_mode = m_mode == Mode::Library || m_mode == Mode::Stats ||
-                         (m_mode == Mode::Gallery && !m_shot_view);
+  const bool rail_mode = !m_xmb && (m_mode == Mode::Library || m_mode == Mode::Stats ||
+                                    (m_mode == Mode::Gallery && !m_shot_view));
   if (!rail_mode && m_mode != Mode::ConfirmQuit && m_mode != Mode::Menu)
     m_rail_focus = false;
   if (m_rail_focus && rail_mode)
@@ -1552,7 +1602,7 @@ void BigPictureWindow::HandleAction(Action action)
     return;
   }
   // Captures and statistics are sections of the side bar: L / R still change section there.
-  if ((action == Action::PageUp || action == Action::PageDown) &&
+  if ((action == Action::PageUp || action == Action::PageDown) && !m_xmb &&
       (m_mode == Mode::Stats || (m_mode == Mode::Gallery && !m_shot_view)))
   {
     m_mode = Mode::Library;
@@ -1566,7 +1616,11 @@ void BigPictureWindow::HandleAction(Action action)
       CancelLaunch();
     break;
   case Mode::Library:
-    if (m_tab == Tab::Settings)
+    if (m_xmb && !m_xmb_settings)
+      HandleXmb(action);
+    else if (m_xmb && action == Action::Back && m_settings_in_items)
+      XmbReturn();  // straight back to the bar, without a stop on the list of categories
+    else if (m_tab == Tab::Settings)
       HandleSettings(action);
     else
       HandleLibrary(action);
@@ -1705,6 +1759,8 @@ void BigPictureWindow::HandleAction(Action action)
 
 void BigPictureWindow::HandleLibrary(Action action)
 {
+  if (m_xmb)
+    return;
   if (action == Action::PageDown || action == Action::PageUp)
   {
     StepSection(action == Action::PageDown ? 1 : -1);
@@ -2326,7 +2382,10 @@ void BigPictureWindow::Tick()
   m_last_tick = now;
   m_time += dt;
   // Captures and statistics are screens of their own: back from an overlay, show them again
-  if (m_mode == Mode::Library && m_section == Section::Shots)
+  if (m_xmb)
+  {
+  }
+  else if (m_mode == Mode::Library && m_section == Section::Shots)
     m_mode = Mode::Gallery;
   else if (m_mode == Mode::Library && m_section == Section::Stats)
     m_mode = Mode::Stats;
@@ -2571,7 +2630,10 @@ QFont BigPictureWindow::LogoFont(int px) const
 
 QFont BigPictureWindow::Font(bool display, int px, int weight) const
 {
-  QFont font(display ? m_display_family : m_text_family);
+  // The cross-bar interface uses the font the user placed in BigPicture/Fonts, if any
+  QFont font(m_xmb && !m_xmb_family.isEmpty() ? m_xmb_family :
+             display                          ? m_display_family :
+                                                m_text_family);
   font.setPixelSize(std::max(1, px));
   font.setWeight(static_cast<QFont::Weight>(weight));
   font.setHintingPreference(QFont::PreferNoHinting);
@@ -2987,6 +3049,12 @@ void BigPictureWindow::DrawScene(QPainter& painter)
       painter.fillRect(rect(), Qt::black);
       DrawGallery(painter);
     }
+    else if (m_xmb)
+    {
+      DrawXmbBackground(painter);
+      DrawHeader(painter, tr("Captures"), QString());
+      DrawGallery(painter);
+    }
     else
     {
       DrawBackground(painter);
@@ -2997,6 +3065,13 @@ void BigPictureWindow::DrawScene(QPainter& painter)
       EndContent(painter);
     }
     DrawToast(painter);
+    return;
+  }
+  if (m_mode == Mode::Stats && m_xmb)
+  {
+    DrawXmbBackground(painter);
+    DrawHeader(painter, tr("Statistiques"), QString());
+    DrawStats(painter);
     return;
   }
   if (m_mode == Mode::Stats)
@@ -3140,6 +3215,27 @@ void BigPictureWindow::DrawScene(QPainter& painter)
     return;
   }
 
+  if (m_xmb)
+  {
+    if (m_xmb_settings)
+    {
+      DrawXmbBackground(painter);
+      QString crumb;
+      if (m_settings_cat >= 0 && m_settings_cat < static_cast<int>(m_settings.size()))
+        crumb = QStringLiteral("›  ") + m_settings[m_settings_cat].name;
+      DrawHeader(painter, tr("Réglages"), crumb);
+      DrawSettings(painter, 104 * height() / 1080.0);
+      m_hint_margin = 0;
+    }
+    else
+    {
+      DrawXmb(painter);
+      if (m_mode == Mode::Library)
+        DrawJumpLetter(painter);
+    }
+  }
+  else
+  {
   DrawBackground(painter);
   DrawRail(painter);
   BeginContent(painter);
@@ -3190,6 +3286,7 @@ void BigPictureWindow::DrawScene(QPainter& painter)
   if (m_mode == Mode::Library)
     DrawJumpLetter(painter);
   EndContent(painter);
+  }
 
   if (m_mode == Mode::Menu)
     DrawMenu(painter);
@@ -4421,7 +4518,7 @@ void BigPictureWindow::DrawSettings(QPainter& painter, qreal top)
           {QStringLiteral("A"), tr("Valider")}};
       if (m_settings_item < count && items[m_settings_item].clear)
         right.push_back({QStringLiteral("X"), tr("Effacer")});
-      right.push_back({QStringLiteral("B"), tr("Catégories")});
+      right.push_back({QStringLiteral("B"), m_xmb && m_mode == Mode::Library ? tr("Retour") : tr("Catégories")});
       DrawHints(painter,
                 {{QStringLiteral("D-Pad-U"), QString()}, {QStringLiteral("D-Pad-D"), tr("Choisir")}},
                 right);
@@ -4432,7 +4529,7 @@ void BigPictureWindow::DrawSettings(QPainter& painter, qreal top)
                 {{QStringLiteral("D-Pad-U"), QString()},
                  {QStringLiteral("D-Pad-D"), tr("Catégorie")}},
                 {{QStringLiteral("A"), tr("Ouvrir")},
-                 {QStringLiteral("B"), rail ? tr("Sections") : tr("Retour")}});
+                 {QStringLiteral("B"), rail && !m_xmb ? tr("Sections") : tr("Retour")}});
     }
   }
 }
@@ -6856,7 +6953,7 @@ void BigPictureWindow::SaveResume()
 
 void BigPictureWindow::CycleSort()
 {
-  if (m_tab == Tab::Settings)
+  if (m_tab == Tab::Settings || (m_xmb && m_tab == Tab::Recent))
   {
     m_audio->Play(Sound::Error);
     return;
@@ -7912,7 +8009,8 @@ void BigPictureWindow::wheelEvent(QWheelEvent* event)
   const int delta = std::abs(d.y()) >= std::abs(d.x()) ? d.y() : -d.x();
   m_wheel_accum += delta;
   // The covers shelf scrolls sideways; everything else up and down
-  const bool sideways = m_mode == Mode::Library && m_section == Section::Home && !m_hero_focus;
+  const bool sideways =
+      !m_xmb && m_mode == Mode::Library && m_section == Section::Home && !m_hero_focus;
   while (std::abs(m_wheel_accum) >= 120)
   {
     const bool back = m_wheel_accum > 0;
@@ -8808,6 +8906,11 @@ void BigPictureWindow::GoSection(Section section, int dir)
 
 void BigPictureWindow::FocusRail()
 {
+  if (m_xmb)
+  {
+    XmbReturn();
+    return;
+  }
   m_rail_focus = true;
   m_rail_index = static_cast<int>(m_section);
   m_audio->Play(Sound::Move);
@@ -8937,12 +9040,12 @@ QString BigPictureWindow::PlayTimeText(const Entry& entry) const
 }
 
 void BigPictureWindow::DrawGlyph(QPainter& painter, int glyph, const QRectF& rect,
-                                 const QColor& color)
+                                 const QColor& color, qreal stroke)
 {
   painter.save();
   painter.translate(rect.topLeft());
   painter.scale(rect.width() / 24.0, rect.height() / 24.0);
-  QPen pen(color, 1.8);
+  QPen pen(color, stroke);
   pen.setCapStyle(Qt::RoundCap);
   pen.setJoinStyle(Qt::RoundJoin);
   painter.setPen(pen);
@@ -9059,6 +9162,15 @@ void BigPictureWindow::DrawGlyph(QPainter& painter, int glyph, const QRectF& rec
     p.cubicTo(20, 5.4, 20, 10.6, 16.5, 11);
     p.moveTo(18, 14.6);
     p.cubicTo(20.2, 15.4, 21.3, 17.2, 21.3, 19.5);
+    break;
+  case G_CLOCK:
+    p.addEllipse(QPointF(12, 12), 8.6, 8.6);
+    line({{12, 7}, {12, 12}, {15.5, 14}});
+    break;
+  case G_CUBE:
+    line({{12, 2.8}, {20.2, 7.4}, {20.2, 16.6}, {12, 21.2}, {3.8, 16.6}, {3.8, 7.4}, {12, 2.8}});
+    line({{3.8, 7.4}, {12, 12}, {20.2, 7.4}});
+    line({{12, 12}, {12, 21.2}});
     break;
   default:  // G_LINK
     p.addRoundedRect(QRectF(8.5, 2.5, 7, 19), 2.5, 2.5);
@@ -10292,4 +10404,795 @@ void BigPictureWindow::DrawMemoryCard(QPainter& painter, const QRectF& card, con
     painter.drawRoundedRect(card.adjusted(-9 * k, -9 * k, 9 * k, 9 * k), 31 * k, 31 * k);
   }
   painter.restore();
+}
+
+// ================================================================== cross-bar interface
+
+namespace
+{
+enum XmbColumn
+{
+  XC_SYSTEM,
+  XC_SETTINGS,
+  XC_PADS,
+  XC_SAVES,
+  XC_MEDIA,
+  XC_RECENT,
+  XC_FAVORITES,
+  XC_GAMECUBE,
+  XC_WII,
+  XC_COUNT,
+};
+constexpr int XMB_GLYPHS[XC_COUNT] = {G_POWER, G_SLIDERS, G_PAD,  G_CARD, G_CAMERA,
+                                      G_CLOCK, G_HEART,   G_CUBE, G_DISC};
+bool XmbIsGames(int col)
+{
+  return col >= XC_RECENT;
+}
+}  // namespace
+
+std::vector<BigPictureWindow::XmbItem> BigPictureWindow::XmbItems(int col) const
+{
+  switch (col)
+  {
+  case XC_SYSTEM:
+    return {{G_MONITOR, tr("Interface classique"), tr("Le Dolphin habituel, à la souris.")},
+            {G_DISC, tr("Menu Wii"), tr("Le menu de la console Wii.")},
+            {G_POWER, tr("Quitter Dolphin"), QString()}};
+  case XC_SETTINGS:
+  {
+    std::vector<XmbItem> items;
+    for (const auto& cat : m_settings)
+    {
+      const int n = static_cast<int>(cat.items.size());
+      items.push_back({G_SLIDERS, cat.name, n == 1 ? tr("1 réglage") : tr("%1 réglages").arg(n)});
+    }
+    return items;
+  }
+  case XC_PADS:
+    return {{G_PLAYERS, tr("Joueurs"), tr("Qui joue sur quel port, pour le multijoueur.")},
+            {G_PAD, tr("Configurer la manette"),
+             tr("Refaire la configuration des touches de la manette du joueur 1.")},
+            {G_LINK, tr("Associer une vraie Wiimote"),
+             tr("Utiliser une Wiimote en Bluetooth à la place d'une manette.")},
+            {G_BARS, tr("Diagnostic des manettes"),
+             tr("Voir en direct ce qu'envoie chaque manette branchée.")}};
+  case XC_SAVES:
+    return {{G_CARD, tr("Cartes mémoire GameCube"),
+             tr("Voir, copier, déplacer ou effacer les sauvegardes des emplacements A et B.")},
+            {G_DISC, tr("Sauvegardes Wii"),
+             tr("Voir, exporter ou effacer les sauvegardes des jeux Wii.")}};
+  case XC_MEDIA:
+    return {{G_CAMERA, tr("Galerie de captures"), tr("Les captures d'écran prises en jeu.")},
+            {G_BARS, tr("Statistiques"), tr("Le temps passé sur chaque jeu.")}};
+  default:
+    return {};
+  }
+}
+
+void BigPictureWindow::XmbApplyColumn()
+{
+  m_xmb_options = false;
+  m_hero_focus = false;
+  m_filter_focus = false;
+  if (!XmbIsGames(m_xmb_col))
+  {
+    m_xmb_y = m_xmb_index[m_xmb_col];
+    return;
+  }
+  switch (m_xmb_col)
+  {
+  case XC_RECENT:
+    m_section = Section::Home;
+    m_tab = Tab::Recent;
+    m_filter = 0;
+    break;
+  case XC_FAVORITES:
+    m_section = Section::Favorites;
+    m_tab = Tab::Favorites;
+    m_filter = 0;
+    break;
+  default:
+    m_section = Section::Library;
+    m_tab = Tab::All;
+    m_filter = m_xmb_col == XC_WII ? 2 : 1;
+    break;
+  }
+  ApplyTab();
+  m_selected =
+      std::clamp(m_xmb_index[m_xmb_col], 0, std::max(0, static_cast<int>(m_entries.size()) - 1));
+  m_xmb_y = m_selected;
+  m_hero_t = 0;
+}
+
+void BigPictureWindow::XmbReturn()
+{
+  m_audio->Play(Sound::Back);
+  BeginTransition(0);
+  if (m_xmb_settings)
+  {
+    SaveBigPictureSettings();
+    m_xmb_settings = false;
+    m_settings_in_items = false;
+  }
+  m_mode = Mode::Library;
+  XmbApplyColumn();
+}
+
+void BigPictureWindow::XmbActivate(int index)
+{
+  m_audio->Play(Sound::Confirm);
+  switch (m_xmb_col)
+  {
+  case XC_SYSTEM:
+    if (index == 0)
+      emit ClassicRequested();
+    else if (index == 1)
+      LaunchWiiMenu();
+    else
+      SetMode(Mode::ConfirmQuit);
+    break;
+  case XC_SETTINGS:
+    if (index < static_cast<int>(m_settings.size()))
+    {
+      BeginTransition(0);
+      m_xmb_settings = true;
+      m_tab = Tab::Settings;
+      m_settings_cat = index;
+      m_settings_item = 0;
+      m_settings_scroll = 0;
+      m_settings_in_items = true;
+    }
+    break;
+  case XC_PADS:
+    if (index == 0)
+    {
+      BeginTransition(0);
+      m_mode_before_players = Mode::Library;
+      m_mode = Mode::Players;
+    }
+    else if (index == 1)
+    {
+      StartSetup(0);
+    }
+    else if (index == 2)
+    {
+      OpenWiiPair();
+    }
+    else
+    {
+      BeginTransition(0);
+      m_diag_index = 0;
+      m_mode = Mode::DeviceDiag;
+    }
+    break;
+  case XC_SAVES:
+    if (index == 0)
+      OpenMemcards();
+    else
+      OpenWiiSaves();
+    break;
+  case XC_MEDIA:
+    if (index == 0)
+      OpenGallery();
+    else
+      OpenStats();
+    break;
+  default:
+    break;
+  }
+}
+
+void BigPictureWindow::HandleXmb(Action action)
+{
+  const bool games = XmbIsGames(m_xmb_col);
+  const Entry* sel = games ? Selected() : nullptr;
+
+  if (m_xmb_options)
+  {
+    // The side panel of a game
+    const auto buttons = sel ? HeroButtons(*sel) : std::vector<int>{};
+    const int n = static_cast<int>(buttons.size());
+    switch (action)
+    {
+    case Action::Up:
+    case Action::Down:
+    {
+      const int next = std::clamp(m_hero_button + (action == Action::Down ? 1 : -1), 0, std::max(0, n - 1));
+      if (next != m_hero_button)
+      {
+        m_hero_button = next;
+        m_audio->Play(Sound::Move);
+      }
+      break;
+    }
+    case Action::Accept:
+      m_xmb_options = false;
+      if (n > 0)
+        ActivateHero(buttons[std::clamp(m_hero_button, 0, n - 1)]);
+      break;
+    case Action::Back:
+    case Action::Options:
+    case Action::Menu:
+    case Action::Left:
+      m_xmb_options = false;
+      m_audio->Play(Sound::Back);
+      break;
+    default:
+      break;
+    }
+    return;
+  }
+
+  const std::vector<XmbItem> items = games ? std::vector<XmbItem>{} : XmbItems(m_xmb_col);
+  const int count = games ? static_cast<int>(m_entries.size()) : static_cast<int>(items.size());
+  int& index = m_xmb_index[m_xmb_col];
+  const auto move = [&](int by) {
+    if (games)
+    {
+      SetSelected(m_selected + by);
+      index = m_selected;
+      return;
+    }
+    const int next = std::clamp(index + by, 0, std::max(0, count - 1));
+    if (next != index)
+    {
+      index = next;
+      m_audio->Play(Sound::Move);
+    }
+  };
+
+  switch (action)
+  {
+  case Action::Left:
+  case Action::Right:
+  {
+    const int next = std::clamp(m_xmb_col + (action == Action::Right ? 1 : -1), 0, XC_COUNT - 1);
+    if (next == m_xmb_col)
+      break;
+    if (games)
+      index = m_selected;
+    m_xmb_col = next;
+    m_xmb_col_t = 0;
+    m_audio->Play(Sound::Page);
+    XmbApplyColumn();
+    break;
+  }
+  case Action::Up:
+    move(-1);
+    break;
+  case Action::Down:
+    move(1);
+    break;
+  case Action::PageUp:
+    move(-6);
+    break;
+  case Action::PageDown:
+    move(6);
+    break;
+  case Action::Accept:
+    if (games)
+    {
+      if (!sel)
+        m_audio->Play(Sound::Error);
+      else if (HasResume(*sel))
+        Launch(*sel, 0, true);
+      else
+        StartNewGame(*sel);
+    }
+    else if (count > 0)
+    {
+      XmbActivate(index);
+    }
+    break;
+  case Action::Options:
+    if (sel)
+    {
+      m_xmb_options = true;
+      m_xmb_options_t = 0;
+      m_hero_button = 0;
+      m_audio->Play(Sound::MenuOpen);
+    }
+    break;
+  case Action::Favorite:
+    if (sel)
+    {
+      ToggleFavorite();
+      index = m_selected;
+    }
+    break;
+  case Action::Sort:
+    if (games && m_xmb_col != XC_RECENT)
+    {
+      CycleSort();
+      index = m_selected;
+      m_xmb_y = m_selected;
+    }
+    break;
+  case Action::Menu:
+    m_audio->Play(Sound::MenuOpen);
+    SetMode(Mode::Menu);
+    m_menu_index = 0;
+    break;
+  case Action::Back:
+    m_audio->Play(Sound::Back);
+    SetMode(Mode::ConfirmQuit);
+    break;
+  default:
+    break;
+  }
+}
+
+QString BigPictureWindow::XmbGameSub(const Entry& e) const
+{
+  QStringList parts;
+  if (m_favorites.contains(e.path))
+    parts << QStringLiteral("★");
+  if (HasResume(e))
+    parts << tr("Reprise automatique");
+  const QString last = LastPlayedText(e);
+  parts << (last == tr("Jamais") ? tr("Jamais lancé") : last);
+  const QString time = PlayTimeText(e);
+  if (time != QStringLiteral("—"))
+    parts << time;
+  const QString region = RegionName(e.game->GetRegion());
+  if (!region.isEmpty())
+    parts << region;
+  if (e.discs.size() > 1)
+    parts << tr("%1 disques").arg(e.discs.size());
+  return parts.join(QStringLiteral("  ·  "));
+}
+
+void BigPictureWindow::DrawXmbBackground(QPainter& painter)
+{
+  const qreal k = height() / 1080.0;
+  const qreal W = QWidget::width(), H = height();
+  const qreal t = m_time;
+  const QColor glow = m_ambient.isValid() && !m_xmb_settings ? m_ambient : ACCENT;
+
+  // A deep colour, lighter towards the bottom right, with slow lights. It is computed small,
+  // with 16 bits per colour, then stretched: no visible steps in the dark shades.
+  {
+    constexpr int BW = 384, BH = 216;
+    const bool lights = m_effect != Prefs::Effect::None;
+    struct Blob
+    {
+      float x, y, r, a, cr, cg, cb;
+    };
+    const QColor second = Shifted(glow, 0.10), third = Shifted(glow, -0.08);
+    const Blob blobs[] = {
+        {float(0.76 + 0.05 * std::sin(t * 0.21)), float(0.24 + 0.06 * std::cos(t * 0.17)), 0.62f,
+         0.42f, glow.redF(), glow.greenF(), glow.blueF()},
+        {float(0.26 + 0.10 * std::sin(t * 0.13 + 1.0)), float(0.90 + 0.05 * std::cos(t * 0.19)), 0.55f,
+         0.26f, second.redF(), second.greenF(), second.blueF()},
+        {float(0.52 + 0.20 * std::sin(t * 0.09 + 2.0)), float(0.52 + 0.22 * std::cos(t * 0.11 + 1.0)),
+         0.40f, 0.14f, third.redF(), third.greenF(), third.blueF()},
+    };
+    const float c0[3] = {BG.redF(), BG.greenF(), BG.blueF()};
+    const float c1[3] = {BG.redF() * 0.60f + glow.redF() * 0.40f,
+                         BG.greenF() * 0.60f + glow.greenF() * 0.40f,
+                         BG.blueF() * 0.60f + glow.blueF() * 0.40f};
+    const float aspect = static_cast<float>(W / H);
+    QImage buf(BW, BH, QImage::Format_RGBX64);
+    for (int y = 0; y < BH; ++y)
+    {
+      QRgba64* row = reinterpret_cast<QRgba64*>(buf.scanLine(y));
+      const float v = (y + 0.5f) / BH;
+      for (int x = 0; x < BW; ++x)
+      {
+        const float u = (x + 0.5f) / BW;
+        const float m = std::clamp((u + v) * 0.5f, 0.0f, 1.0f);
+        float c[3] = {c0[0] + (c1[0] - c0[0]) * m, c0[1] + (c1[1] - c0[1]) * m,
+                      c0[2] + (c1[2] - c0[2]) * m};
+        if (lights)
+        {
+          for (const Blob& bl : blobs)
+          {
+            const float dx = (u - bl.x) * aspect, dy = v - bl.y;
+            const float d2 = (dx * dx + dy * dy) / (bl.r * bl.r * aspect * aspect * 0.5f);
+            if (d2 >= 1.0f)
+              continue;
+            const float w = (1 - d2) * (1 - d2) * bl.a;
+            c[0] += (bl.cr - c[0]) * w;
+            c[1] += (bl.cg - c[1]) * w;
+            c[2] += (bl.cb - c[2]) * w;
+          }
+        }
+        const auto q = [](float value) {
+          return static_cast<quint16>(std::clamp(value, 0.0f, 1.0f) * 65535.0f);
+        };
+        row[x] = qRgba64(q(c[0]), q(c[1]), q(c[2]), 65535);
+      }
+    }
+    painter.save();
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawImage(QRectF(0, 0, W, H), buf);
+    painter.restore();
+  }
+  if (m_effect == Prefs::Effect::None)
+    return;
+
+  // The wave: a sheet of fine lines flowing across the screen
+  painter.save();
+  constexpr int LINES = 22;
+  constexpr int STEPS = 72;
+  const QColor line_colour = TEXT;
+  const auto wave_y = [&](qreal x, int j) {
+    const qreal u = x / W;
+    const qreal spread = 0.55 + 0.45 * std::sin(u * 3.1 + t * 0.17 + 0.6);
+    return H * 0.60 + std::sin(u * 4.2 + t * 0.26 + j * 0.035) * 86 * k +
+           std::sin(u * 9.1 - t * 0.19 + 1.3 + j * 0.02) * 30 * k + j * 9.0 * k * spread;
+  };
+  QPolygonF top, bottom;
+  for (int j = 0; j < LINES; ++j)
+  {
+    QPainterPath path;
+    for (int i = 0; i <= STEPS; ++i)
+    {
+      const qreal x = W * i / STEPS;
+      const qreal y = wave_y(x, j);
+      if (i == 0)
+        path.moveTo(x, y);
+      else
+        path.lineTo(x, y);
+      if (j == 0)
+        top << QPointF(x, y);
+      if (j == LINES - 1)
+        bottom.prepend(QPointF(x, y));
+    }
+    const qreal a = j == 0 ? 0.42 : 0.05 + 0.07 * (1.0 - static_cast<qreal>(j) / LINES);
+    painter.setPen(QPen(WithAlpha(line_colour, a), (j == 0 ? 1.8 : 1.1) * k));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawPath(path);
+  }
+  {
+    QPainterPath sheet;
+    sheet.addPolygon(top + bottom);
+    sheet.closeSubpath();
+    QLinearGradient g(0, H * 0.5, 0, H * 0.95);
+    g.setColorAt(0, WithAlpha(line_colour, 0.13));
+    g.setColorAt(1, WithAlpha(line_colour, 0.0));
+    painter.fillPath(sheet, g);
+  }
+  // Sparks riding the wave
+  painter.setPen(Qt::NoPen);
+  for (int i = 0; i < 46; ++i)
+  {
+    const qreal x = std::fmod(Hash01(i, 2) + t * (0.004 + Hash01(i, 3) * 0.012), 1.0) * W;
+    const qreal y = wave_y(x, static_cast<int>(Hash01(i, 4) * LINES)) - Hash01(i, 5) * 26 * k;
+    const qreal tw = 0.5 + 0.5 * std::sin(t * (1.2 + Hash01(i, 6) * 2.4) + i);
+    painter.setBrush(WithAlpha(line_colour, 0.10 + 0.55 * tw * tw));
+    const qreal r = (1.0 + Hash01(i, 7) * 1.8) * k;
+    painter.drawEllipse(QPointF(x, y), r, r);
+  }
+  painter.restore();
+}
+
+void BigPictureWindow::DrawXmb(QPainter& painter)
+{
+  const qreal k = height() / 1080.0;
+  const qreal W = width(), H = height();
+
+  if (!m_xmb_started && !m_all.empty())
+  {
+    // First time: the recent games, or every GameCube game when nothing was played yet
+    m_xmb_started = true;
+    m_xmb_col = XC_RECENT;
+    XmbApplyColumn();
+    if (m_entries.empty())
+    {
+      m_xmb_col = XC_GAMECUBE;
+      XmbApplyColumn();
+    }
+    m_xmb_x = m_xmb_col;
+  }
+
+  DrawXmbBackground(painter);
+
+  const bool games = XmbIsGames(m_xmb_col);
+  const std::vector<XmbItem> items = games ? std::vector<XmbItem>{} : XmbItems(m_xmb_col);
+  const int count = games ? static_cast<int>(m_entries.size()) : static_cast<int>(items.size());
+  const int cur =
+      std::clamp(games ? m_selected : m_xmb_index[m_xmb_col], 0, std::max(0, count - 1));
+  if (!games)
+    m_xmb_index[m_xmb_col] = cur;
+
+  m_xmb_x += (m_xmb_col - m_xmb_x) * 0.22;
+  if (std::abs(m_xmb_col - m_xmb_x) < 0.002)
+    m_xmb_x = m_xmb_col;
+  m_xmb_y += (cur - m_xmb_y) * 0.26;
+  if (std::abs(cur - m_xmb_y) < 0.002)
+    m_xmb_y = cur;
+  m_xmb_col_t = std::min<qreal>(1, m_xmb_col_t + 0.06);
+
+  const qreal bar_y = 236 * k;   // centre of the line of categories
+  const qreal cross_x = 430 * k; // where the column crosses it
+  const qreal step_x = 200 * k;
+
+  // ---- Categories
+  const QString names[XC_COUNT] = {tr("Système"), tr("Réglages"), tr("Manettes"),
+                                   tr("Sauvegardes"), tr("Captures"), tr("Récents"),
+                                   tr("Favoris"), QStringLiteral("GameCube"), QStringLiteral("Wii")};
+  for (int c = 0; c < XC_COUNT; ++c)
+  {
+    const qreal d = c - m_xmb_x;
+    const qreal x = cross_x + d * step_x;
+    if (x < -120 * k || x > W + 120 * k)
+      continue;
+    const qreal f = std::clamp<qreal>(1 - std::abs(d), 0, 1);
+    const qreal size = (58 + 38 * f) * k;
+    const QRectF r(x - size / 2, bar_y - size / 2, size, size);
+    if (f > 0.01)
+    {
+      QRadialGradient halo(QPointF(x, bar_y), size * 1.25);
+      halo.setColorAt(0, WithAlpha(TEXT, 0.16 * f));
+      halo.setColorAt(1, WithAlpha(TEXT, 0));
+      painter.fillRect(QRectF(x - size * 1.3, bar_y - size * 1.3, size * 2.6, size * 2.6), halo);
+    }
+    DrawGlyph(painter, XMB_GLYPHS[c], r, WithAlpha(TEXT, 0.42 + 0.58 * f), 1.35);
+    if (f > 0.05)
+    {
+      painter.setFont(Font(false, int(20 * k), 600));
+      painter.setPen(WithAlpha(TEXT, f));
+      painter.drawText(QRectF(x - 150 * k, bar_y + size / 2 + 6 * k, 300 * k, 30 * k),
+                       Qt::AlignCenter, names[c]);
+    }
+    AddHit(QRectF(x - step_x / 2, bar_y - 70 * k, step_x, 150 * k), [this, c] {
+      if (c == m_xmb_col || m_xmb_options)
+        return;
+      if (XmbIsGames(m_xmb_col))
+        m_xmb_index[m_xmb_col] = m_selected;
+      m_xmb_col = c;
+      m_xmb_col_t = 0;
+      m_audio->Play(Sound::Page);
+      XmbApplyColumn();
+    });
+  }
+
+  // ---- Items of the column: the selected one under the line, those before it above
+  const qreal sel_y = bar_y + 206 * k;
+  const qreal above_y = bar_y - 140 * k;
+  const auto item_y = [&](qreal d) {
+    if (d >= 0)
+      return d <= 1 ? sel_y + d * 128 * k : sel_y + 128 * k + (d - 1) * 86 * k;
+    const qreal e = -d;
+    return e <= 1 ? sel_y + (above_y - sel_y) * e : above_y - (e - 1) * 86 * k;
+  };
+  const qreal fade = EaseOut(m_xmb_col_t) * std::clamp<qreal>(1 - std::abs(m_xmb_col - m_xmb_x) * 1.6, 0, 1);
+  const qreal text_x = cross_x + 96 * k;
+  const qreal text_w = W - text_x - (games ? 760 : 140) * k;
+  const QSize cover_size(int(92 * k), int(128 * k));
+  for (int i = std::max(0, cur - 4); i < std::min(count, cur + 10); ++i)
+  {
+    const qreal d = i - m_xmb_y;
+    const qreal y = item_y(d);
+    if (y < -90 * k || y > H - 96 * k)
+      continue;
+    const qreal f = std::clamp<qreal>(1 - std::abs(d), 0, 1);
+    qreal alpha = fade * (0.50 + 0.50 * f);
+    if (d < -0.5)
+      alpha *= std::max<qreal>(0.2, 1 - (-d - 0.5) * 0.35);
+    if (y > H - 220 * k)
+      alpha *= std::clamp<qreal>((H - 96 * k - y) / (124 * k), 0, 1);
+    const qreal ih = (62 + 64 * f) * k;
+    painter.setOpacity(alpha);
+    QString title, sub;
+    if (games)
+    {
+      const Entry& e = m_entries[i];
+      title = e.title;
+      if (f > 0.4)
+        sub = XmbGameSub(e);
+      const qreal iw = ih * 0.714;
+      const QRectF cr(cross_x - iw / 2, y - ih / 2, iw, ih);
+      const QPixmap cover = CoverFor(e, cover_size);
+      QPainterPath clip;
+      clip.addRoundedRect(cr, 6 * k, 6 * k);
+      painter.save();
+      painter.setClipPath(clip, Qt::IntersectClip);
+      if (!cover.isNull())
+      {
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawPixmap(cr, cover, QRectF(cover.rect()));
+      }
+      else
+      {
+        QColor c = AmbientFor(e);
+        if (!c.isValid() || c == SURFACE)
+          c = RAISED;
+        painter.fillRect(cr, c);
+        painter.setFont(Font(true, int(ih * 0.26), 700));
+        painter.setPen(QColor(255, 255, 255, 220));
+        painter.drawText(cr, Qt::AlignCenter, e.title.left(1).toUpper());
+      }
+      painter.restore();
+      if (f > 0.4)
+      {
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(WithAlpha(TEXT, 0.9 * f), 2.5 * k));
+        painter.drawRoundedRect(cr.adjusted(-4 * k, -4 * k, 4 * k, 4 * k), 9 * k, 9 * k);
+      }
+    }
+    else
+    {
+      title = items[i].title;
+      if (f > 0.4)
+        sub = items[i].sub;
+      const qreal g = ih * 0.56;
+      DrawGlyph(painter, items[i].glyph, QRectF(cross_x - g / 2, y - g / 2, g, g), TEXT, 1.5);
+    }
+    const QFont tf = Font(true, int((24 + 12 * f) * k), f > 0.5 ? 700 : 500);
+    painter.setFont(tf);
+    painter.setPen(TEXT);
+    const bool two = !sub.isEmpty();
+    painter.drawText(QRectF(text_x, y - (two ? 44 * k * f + 22 * k * (1 - f) : 22 * k), text_w, 44 * k),
+                     Qt::AlignVCenter, QFontMetricsF(tf).elidedText(title, Qt::ElideRight, text_w));
+    if (two)
+    {
+      const QFont sf = Font(false, int(19 * k), 400);
+      painter.setFont(sf);
+      painter.setPen(WithAlpha(TEXT_SOFT, f));
+      painter.drawText(QRectF(text_x, y + 6 * k, text_w, 30 * k), Qt::AlignVCenter,
+                       QFontMetricsF(sf).elidedText(sub, Qt::ElideRight, text_w));
+    }
+    painter.setOpacity(1.0);
+    AddHit(QRectF(cross_x - 70 * k, y - ih / 2, text_w + 170 * k, ih), [this, i, games] {
+      if (m_xmb_options)
+        return;
+      const int now = games ? m_selected : m_xmb_index[m_xmb_col];
+      if (i == now)
+      {
+        HandleAction(Action::Accept);
+      }
+      else if (games)
+      {
+        SetSelected(i);
+        m_xmb_index[m_xmb_col] = m_selected;
+      }
+      else
+      {
+        m_xmb_index[m_xmb_col] = i;
+        m_audio->Play(Sound::Move);
+      }
+    });
+  }
+  if (count == 0)
+  {
+    painter.setOpacity(fade);
+    painter.setFont(Font(true, int(30 * k), 700));
+    painter.setPen(TEXT);
+    painter.drawText(QRectF(cross_x - 48 * k, sel_y - 40 * k, W * 0.6, 44 * k), Qt::AlignVCenter,
+                     m_xmb_col == XC_FAVORITES ? tr("Aucun favori pour l'instant") :
+                     m_xmb_col == XC_RECENT    ? tr("Aucun jeu lancé récemment") :
+                                                 tr("Aucun jeu"));
+    painter.setFont(Font(false, int(19 * k), 400));
+    painter.setPen(TEXT_SOFT);
+    painter.drawText(QRectF(cross_x - 48 * k, sel_y + 6 * k, W * 0.7, 30 * k), Qt::AlignVCenter,
+                     m_xmb_col == XC_FAVORITES ? tr("Appuie sur Y sur un jeu pour l'ajouter ici.") :
+                     m_xmb_col == XC_RECENT ?
+                                                 tr("Les jeux lancés depuis le mode manette apparaîtront ici.") :
+                                                 tr("Aucun jeu de cette console dans tes dossiers."));
+    painter.setOpacity(1.0);
+  }
+
+  // ---- The selected game, on the right
+  const Entry* sel = games ? Selected() : nullptr;
+  if (sel && count > 0)
+  {
+    const qreal e = EaseOut(m_hero_t) * fade;
+    const qreal right = W - 64 * k;
+    const qreal top = bar_y + 96 * k;
+    painter.save();
+    painter.setOpacity(e);
+    const bool resume = HasResume(*sel);
+    const QPixmap& shot = resume ? ResumeShot(*sel) : QPixmap();
+    if (resume && !shot.isNull())
+    {
+      // The saved moment, with the cover laid over its corner
+      const qreal aspect = std::clamp<qreal>(ResumeAspect(*sel), 1.2, 1.8);
+      const qreal sh = 430 * k, sw = sh * aspect;
+      const QRectF sr(right - sw, top, sw, sh);
+      QPainterPath clip;
+      clip.addRoundedRect(sr, 16 * k, 16 * k);
+      painter.save();
+      painter.setClipPath(clip, Qt::IntersectClip);
+      painter.setRenderHint(QPainter::SmoothPixmapTransform);
+      painter.drawPixmap(sr, shot, QRectF(shot.rect()));
+      painter.fillRect(QRectF(sr.left(), sr.bottom() - 44 * k, sw, 44 * k),
+                       WithAlpha(QColor(8, 7, 18), 0.82));
+      painter.restore();
+      painter.setBrush(Qt::NoBrush);
+      painter.setPen(QPen(WithAlpha(TEXT, 0.35), std::max<qreal>(1, 1.5 * k)));
+      painter.drawRoundedRect(sr, 16 * k, 16 * k);
+      const QDateTime when = QFileInfo(ResumeStatePath(sel->game->GetGameID())).lastModified();
+      painter.setFont(Font(false, int(17 * k), 500));
+      painter.setPen(QColor(232, 230, 246));
+      painter.drawText(QRectF(sr.left() + 150 * k, sr.bottom() - 44 * k, sw - 166 * k, 44 * k),
+                       Qt::AlignVCenter | Qt::AlignRight,
+                       tr("Sauvegarde auto · %1")
+                           .arg(UiLocale().toString(when, QStringLiteral("d MMM, HH:mm"))));
+      const qreal ch = 250 * k, cw = ch * 0.714;
+      DrawCover(painter, *sel, QRectF(sr.left() - cw * 0.42, sr.bottom() - ch + 56 * k, cw, ch), 0);
+    }
+    else
+    {
+      const qreal ch = 540 * k, cw = ch * 0.714;
+      DrawCover(painter, *sel, QRectF(right - cw - 40 * k, top - 10 * k, cw, ch), 0);
+    }
+    painter.restore();
+  }
+
+  DrawHeader(painter, QString(), QString());
+
+  // ---- Side panel: what can be done with the game
+  if (m_xmb_options && sel)
+  {
+    m_xmb_options_t = std::min<qreal>(1, m_xmb_options_t + 0.12);
+    const qreal e = EaseOut(m_xmb_options_t);
+    m_hits.clear();
+    painter.fillRect(QRectF(0, 0, W, H), WithAlpha(QColor(4, 4, 10), 0.45 * e));
+    const qreal pw = 470 * k;
+    const QRectF panel(W - pw * e, 0, pw, H);
+    painter.fillRect(panel, WithAlpha(SURFACE_DEEP, 0.97));
+    painter.fillRect(QRectF(panel.left(), 0, std::max<qreal>(1, k), H), LINE);
+    const QFont tf = Font(true, int(26 * k), 700);
+    painter.setFont(tf);
+    painter.setPen(TEXT);
+    painter.drawText(QRectF(panel.left() + 36 * k, 200 * k, pw - 72 * k, 80 * k),
+                     Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignBottom, sel->title);
+    const auto buttons = HeroButtons(*sel);
+    for (size_t i = 0; i < buttons.size(); ++i)
+    {
+      const HeroLabel l = LabelOfHero(buttons[i], m_favorites.contains(sel->path));
+      const QRectF r(panel.left() + 24 * k, 310 * k + i * 70 * k, pw - 48 * k, 62 * k);
+      const bool on = static_cast<int>(i) == m_hero_button;
+      if (on)
+      {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(TEXT);
+        painter.drawRoundedRect(r, 14 * k, 14 * k);
+      }
+      painter.setFont(Font(false, int(21 * k), on ? 700 : 500));
+      painter.setPen(on ? BG : TEXT);
+      painter.drawText(r.adjusted(22 * k, 0, 0, 0), Qt::AlignVCenter, l.text);
+      AddHit(r, [this, i] {
+        m_hero_button = static_cast<int>(i);
+        HandleAction(Action::Accept);
+      });
+    }
+    painter.setFont(Font(false, int(17 * k), 400));
+    painter.setPen(TEXT_DIM);
+    DrawIcon(painter, QStringLiteral("A"), QRectF(panel.left() + 30 * k, H - 86 * k, 36 * k, 36 * k));
+    painter.drawText(QRectF(panel.left() + 74 * k, H - 86 * k, 130 * k, 36 * k), Qt::AlignVCenter,
+                     tr("Valider"));
+    DrawIcon(painter, QStringLiteral("B"), QRectF(panel.left() + 210 * k, H - 86 * k, 36 * k, 36 * k));
+    painter.drawText(QRectF(panel.left() + 254 * k, H - 86 * k, 160 * k, 36 * k), Qt::AlignVCenter,
+                     tr("Fermer"));
+    return;
+  }
+
+  if (m_mode == Mode::Library)
+  {
+    std::vector<std::pair<QString, QString>> right_hints;
+    if (games && sel)
+    {
+      right_hints = {{QStringLiteral("A"), HasResume(*sel) ? tr("Reprendre") : tr("Jouer")},
+                     {QStringLiteral("X"), tr("Options")},
+                     {QStringLiteral("Y"), tr("Favori")}};
+      if (m_xmb_col != XC_RECENT)
+      {
+        const int sort = Settings::GetQSettings().value(QStringLiteral("bigpicture/sort"), 0).toInt();
+        const QString sorts[] = {tr("Nom"), tr("Dernière partie"), tr("Temps de jeu")};
+        right_hints.push_back(
+            {QStringLiteral("Z"), tr("Tri : %1").arg(sorts[std::clamp(sort, 0, 2)])});
+      }
+    }
+    else if (!games)
+    {
+      right_hints = {{QStringLiteral("A"), tr("Ouvrir")}};
+    }
+    right_hints.push_back({QStringLiteral("B"), tr("Quitter")});
+    right_hints.push_back({QStringLiteral("Start-Pause"), tr("Menu")});
+    DrawHints(painter, {{QStringLiteral("Control_Stick"), tr("Naviguer")}}, right_hints);
+  }
 }

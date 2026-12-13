@@ -111,6 +111,7 @@ enum class Transition
 };
 
 View GetView();
+bool XmbLayout();  // the cross-bar interface instead of the side bar
 Effect GetEffect();
 Theme GetTheme();
 IntroStyle GetIntroStyle();
