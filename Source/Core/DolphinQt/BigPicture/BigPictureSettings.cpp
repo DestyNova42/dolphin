@@ -559,10 +559,11 @@ std::vector<BigPictureSettingCategory> BuildBigPictureSettings(const BigPictureS
                                     "échangés. En jeu, rien ne change."),
                                  QStringLiteral("bigpicture/swap_menu_buttons"), false, {}));
     c.items.push_back(PrefChoice(Tr("Icônes des boutons"),
-                                 Tr("Les boutons affichés en bas de l'écran."),
+                                 Tr("Les boutons affichés en bas de l'écran. Aucune : le menu sans les icônes ni leur aide."),
                                  QStringLiteral("bigpicture/icons"),
                                  {Tr("GameCube"), Tr("Wii (manette classique)"),
-                                  QStringLiteral("Xbox"), QStringLiteral("PlayStation")},
+                                  QStringLiteral("Xbox"), QStringLiteral("PlayStation"),
+                                  Tr("Aucune")},
                                  0, {}));
     c.items.push_back(PrefChoice(
         Tr("Couleur du fond (barre croisée)"),

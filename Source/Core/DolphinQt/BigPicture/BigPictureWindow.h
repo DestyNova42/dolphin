@@ -371,6 +371,15 @@ private:
                   const std::vector<std::pair<QString, QString>>& hints);
   void DrawSetup(QPainter& painter);
   void DrawPause(QPainter& painter);
+  void DrawPauseXmb(QPainter& painter);
+  void DrawMemcardsXmb(QPainter& painter);
+  void DrawWiiSavesXmb(QPainter& painter);
+  void DrawXmbSidePanel(QPainter& painter, const QString& title, const std::vector<QString>& items,
+                        int selected, int danger, qreal e, const std::function<void(int)>& click);
+  qreal m_mc_x = 0, m_mc_y = 0, m_mc_panel_t = 0;
+  qreal m_ws_y = 0, m_ws_panel_t = 0;
+  qreal m_pause_y = 0;
+  qreal m_pause_slot_t = 0;
   void DrawToast(QPainter& painter);
 
   QPixmap CoverFor(const Entry& entry, const QSize& size);
@@ -568,7 +577,7 @@ private:
   qint64 m_home_down_since = -1;
   bool m_slept_in_game = false;
   bool m_wii_icons = false;
-  int m_icon_style = 0;  // 0 GameCube, 1 Wii Classic Controller, 2 Xbox, 3 PlayStation
+  int m_icon_style = 0;  // 0 GameCube, 1 Wii Classic Controller, 2 Xbox, 3 PlayStation, 4 none
   bool DrawFlatIcon(QPainter& painter, int style, const QString& name, const QRectF& rect);
   bool m_swap_menu_buttons = false;
   int m_sleep_fd = -1;  // logind "delay" inhibitor (Linux)

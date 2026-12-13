@@ -62,6 +62,7 @@
 #include "Common/CommonPaths.h"
 #include "Common/FileUtil.h"
 #include "Core/Config/GraphicsSettings.h"
+#include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/LoadingProgress.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/Widescreen.h"
@@ -219,6 +220,13 @@ enum Glyph
   G_LINK,
   G_CLOCK,
   G_CUBE,
+  G_WINDOW,
+  G_SPARK,
+  G_SOUND,
+  G_CHIP,
+  G_WRENCH,
+  G_CONSOLE,
+  G_SYSTEM,
 };
 
 QColor WithAlpha(QColor c, qreal a);
@@ -1468,6 +1476,17 @@ void BigPictureWindow::keyPressEvent(QKeyEvent* event)
       FinishRemap(false);
     return;
   }
+  if (event->key() == Qt::Key_F9 && m_mode == Mode::Library && Selected() &&
+      qEnvironmentVariableIsSet("BIGPICTURE_PROF"))
+  {
+    // (development) the quick menu without a game, to look at its drawing
+    m_running_entry = *Selected();
+    m_mode = Mode::Pause;
+    m_overlay_t = 0;
+    m_pause_index = 0;
+    m_pause_settings = false;
+    return;
+  }
   if (m_mode == Mode::DeviceDiag && (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right))
   {
     m_diag_index += event->key() == Qt::Key_Right ? 1 : -1;
@@ -2228,25 +2247,24 @@ void BigPictureWindow::OpenPause()
   QFile::remove(PauseShotPath());
   Core::SaveScreenShot("bigpicture_pause");
   m_game_aspect = GameAspect();
-  // The capture is written by the next frame the game shows: the game is paused only once
-  // the file is there and complete (or after a moment, if no frame comes).
+  // The capture is taken from the next frame the game shows: the game is paused as soon as
+  // that frame has been picked up (writing the picture goes on by itself), so the game stops
+  // within a frame or two instead of waiting for the file.
   {
     const int token = ++m_pause_token;
     auto* poll = new QTimer(this);
-    poll->setInterval(25);
-    auto last_size = std::make_shared<qint64>(-1);
+    poll->setTimerType(Qt::PreciseTimer);
+    poll->setInterval(4);
     auto tries = std::make_shared<int>(0);
-    connect(poll, &QTimer::timeout, this, [this, poll, token, last_size, tries] {
+    const bool movie = Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES);
+    connect(poll, &QTimer::timeout, this, [this, poll, token, tries, movie] {
       if (m_mode != Mode::Pause || token != m_pause_token)
       {
         poll->deleteLater();
         return;
       }
-      const QFileInfo info(PauseShotPath());
-      const qint64 size = info.exists() ? info.size() : 0;
-      const bool ready = size > 0 && size == *last_size;
-      *last_size = size;
-      if (ready || ++*tries > 60)
+      const bool taken = !movie && g_frame_dumper && !g_frame_dumper->IsFrameDumping();
+      if (taken || ++*tries > (movie ? 30 : 75))
       {
         poll->deleteLater();
         Core::SetState(Core::System::GetInstance(), Core::State::Paused);
@@ -2729,6 +2747,11 @@ QString WiiIconName(const QString& name)
 void BigPictureWindow::DrawIcon(QPainter& painter, const QString& name_in, const QRectF& rect)
 {
   const QString& name = name_in;
+  const bool real_buttons = m_mode == Mode::PadTest || m_mode == Mode::WiiTest ||
+                            m_mode == Mode::Remap || m_mode == Mode::Calibrate ||
+                            m_mode == Mode::Setup;
+  if (m_icon_style == 4 && !real_buttons)
+    return;  // "no icons" chosen in the settings
   // Clean drawn icons, in the style chosen in the settings (the testers and the remap keep
   // the pictures of the real GameCube buttons)
   if (m_mode != Mode::PadTest && m_mode != Mode::WiiTest && m_mode != Mode::Remap &&
@@ -2820,6 +2843,11 @@ void BigPictureWindow::DrawHints(QPainter& painter,
                                  const std::vector<std::pair<QString, QString>>& left,
                                  const std::vector<std::pair<QString, QString>>& right)
 {
+  if (m_icon_style == 4 && m_mode != Mode::PadTest && m_mode != Mode::WiiTest &&
+      m_mode != Mode::Remap && m_mode != Mode::Calibrate && m_mode != Mode::Setup)
+  {
+    return;  // "no icons": the menu without the buttons nor their help
+  }
   const qreal k = height() / 1080.0;
   const QFont font = Font(false, int(20 * k), 400);
   painter.setFont(font);
@@ -3011,7 +3039,7 @@ void BigPictureWindow::paintEvent(QPaintEvent*)
 
   m_hits.clear();
   m_icon_style =
-      std::clamp(Settings::GetQSettings().value(QStringLiteral("bigpicture/icons"), 0).toInt(), 0, 3);
+      std::clamp(Settings::GetQSettings().value(QStringLiteral("bigpicture/icons"), 0).toInt(), 0, 4);
   m_wii_icons = m_icon_style == 1;
   m_swap_menu_buttons =
       Settings::GetQSettings().value(QStringLiteral("bigpicture/swap_menu_buttons"), false).toBool();
@@ -3174,7 +3202,10 @@ void BigPictureWindow::DrawScene(QPainter& painter)
   if (m_mode == Mode::WiiSaves)
   {
     DrawBackground(painter);
-    DrawTopBar(painter);
+    if (m_xmb)
+      DrawHeader(painter, QString(), QString());
+    else
+      DrawTopBar(painter);
     DrawWiiSaves(painter);
     DrawToast(painter);
     return;
@@ -3494,7 +3525,7 @@ void BigPictureWindow::DrawBackdrop(QPainter& painter, const QColor& c0q, const 
         edge[r][x] = e * BH;
         thick[r][x] = std::max(1.5f, w * BH);
         fold[r][x] = u * 7.5f + t * 0.31f + ph;
-        top_min = std::min(top_min, edge[r][x] - 3.0f);
+        top_min = std::min(top_min, edge[r][x] - 4.0f);
         bottom_max = std::max(bottom_max, edge[r][x] + thick[r][x] + 1.0f);
       }
     }
@@ -3552,29 +3583,31 @@ void BigPictureWindow::DrawBackdrop(QPainter& painter, const QColor& c0q, const 
         for (int r = RIBBONS - 1; r >= 0; --r)
         {
           const float d = y - edge[r][x];
-          if (d < -3.0f || d > thick[r][x] + 1.0f)
+          if (d < -4.0f || d > thick[r][x] + 1.0f)
             continue;
           const float gain = r == 0 ? 1.0f : 0.55f;
-          // bright thread along the upper edge
+          // soft glow along the upper edge (the sharp thread is drawn over the picture)
           {
-            const float f = 1.0f / (1.0f + d * d * 0.42f);
-            light += gain * 0.30f * f * f;
+            const float f = 1.0f / (1.0f + d * d * 0.30f);
+            light += gain * 0.20f * f * f;
           }
-          if (d >= 0)
+          // The cloth itself: lighter near the edge, with slow folds, fading out below.
+          // Its borders are spread over one row, so that stretching the picture gives a
+          // clean line and no steps.
+          const float cover = std::clamp(d + 0.5f, 0.0f, 1.0f) *
+                              std::clamp(thick[r][x] - d, 0.0f, 1.0f);
+          if (cover > 0)
           {
-            // the cloth itself: lighter near the edge, with slow folds, fading out below
-            const float sdepth = d / thick[r][x];
-            if (sdepth < 1.0f)
-            {
-              const float body = (1 - sdepth) * (1 - sdepth);
-              // (a cheap sine: a parabola per half period)
-              float ph = (fold[r][x] + sdepth * 5.2f) * 0.31830989f;
-              ph -= 2.0f * std::floor(ph * 0.5f);  // 0..2
-              const float half = ph < 1.0f ? ph : ph - 1.0f;
-              const float sine = 4.0f * half * (1.0f - half) * (ph < 1.0f ? 1.0f : -1.0f);
-              const float folds = 0.5f + 0.5f * sine;
-              light += gain * (0.050f + 0.150f * body + 0.060f * folds * folds * (1 - sdepth));
-            }
+            const float sdepth = std::clamp(d / thick[r][x], 0.0f, 1.0f);
+            const float body = (1 - sdepth) * (1 - sdepth);
+            // (a cheap sine: a parabola per half period)
+            float ph = (fold[r][x] + sdepth * 5.2f) * 0.31830989f;
+            ph -= 2.0f * std::floor(ph * 0.5f);  // 0..2
+            const float half = ph < 1.0f ? ph : ph - 1.0f;
+            const float sine = 4.0f * half * (1.0f - half) * (ph < 1.0f ? 1.0f : -1.0f);
+            const float folds = 0.5f + 0.5f * sine;
+            light += cover * gain *
+                     (0.045f + 0.150f * body + 0.060f * folds * folds * (1 - sdepth));
           }
         }
         if (light > 0)
@@ -3611,6 +3644,33 @@ void BigPictureWindow::DrawBackdrop(QPainter& painter, const QColor& c0q, const 
   painter.setCompositionMode(QPainter::CompositionMode_Source);
   painter.drawImage(QRectF(0, 0, W, H), buf);
   painter.restore();
+  if (ribbon)
+  {
+    // The bright thread on each ribbon's upper edge, drawn at the screen's own sharpness
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setBrush(Qt::NoBrush);
+    const int n = 96;
+    for (int r = RIBBONS - 1; r >= 0; --r)
+    {
+      const float ph = r * 2.1f;
+      QPainterPath path;
+      for (int i = 0; i <= n; ++i)
+      {
+        const float u = static_cast<float>(i) / n;
+        const float e = 0.585f + r * 0.035f + 0.085f * std::sin(u * 4.3f + t * 0.24f + ph) +
+                        0.030f * std::sin(u * 9.4f - t * 0.17f + 1.3f + ph);
+        const QPointF p(u * W, e * H);
+        if (i == 0)
+          path.moveTo(p);
+        else
+          path.lineTo(p);
+      }
+      painter.setPen(QPen(WithAlpha(TEXT, r == 0 ? 0.42 : 0.24), std::max<qreal>(1.0, H / 900.0)));
+      painter.drawPath(path);
+    }
+    painter.restore();
+  }
 }
 
 void BigPictureWindow::DrawGlow(QPainter& painter, const QColor& glow, qreal strength)
@@ -3620,6 +3680,12 @@ void BigPictureWindow::DrawGlow(QPainter& painter, const QColor& glow, qreal str
 
 void BigPictureWindow::DrawBackground(QPainter& painter)
 {
+  if (m_xmb)
+  {
+    // The cross bar keeps its own background on every screen
+    DrawXmbBackground(painter);
+    return;
+  }
   const qreal k = height() / 1080.0;
   const qreal t = m_time;
   const qreal W = QWidget::width(), H = height();
@@ -4953,6 +5019,12 @@ void BigPictureWindow::DrawPause(QPainter& painter)
     return;
   }
 
+  if (m_xmb)
+  {
+    DrawPauseXmb(painter);
+    return;
+  }
+
   painter.save();
   painter.translate(-(1 - e) * 120 * k, 0);
   painter.setOpacity(e);
@@ -5147,6 +5219,229 @@ void BigPictureWindow::DrawPause(QPainter& painter)
 
   DrawHints(painter, {}, {{QStringLiteral("A"), tr("Valider")},
                           {QStringLiteral("B"), tr("Reprendre")}});
+}
+
+void BigPictureWindow::DrawPauseXmb(QPainter& painter)
+{
+  // The quick menu of the cross bar: one column over the game, the chosen line bigger, and
+  // the save slot on the right.
+  const qreal k = height() / 1080.0;
+  const qreal W = width(), H = height();
+  const qreal e = EaseOut(m_overlay_t);
+  const std::vector<int> items = PauseItems();
+  const int n = static_cast<int>(items.size());
+  const int cur = std::clamp(m_pause_index, 0, n - 1);
+  if (m_overlay_t < 0.05)
+    m_pause_y = cur;
+  m_pause_y += (cur - m_pause_y) * 0.26;
+  if (std::abs(cur - m_pause_y) < 0.002)
+    m_pause_y = cur;
+
+  // a darker side under the column, so that it reads over any game
+  QLinearGradient side(0, 0, W * 0.62, 0);
+  side.setColorAt(0, WithAlpha(QColor(4, 4, 10), 0.62 * e));
+  side.setColorAt(1, WithAlpha(QColor(4, 4, 10), 0));
+  painter.fillRect(QRectF(0, 0, W * 0.62, H), side);
+
+  const qreal cross_x = 210 * k;
+  const qreal text_x = cross_x + 78 * k;
+  const qreal text_w = 640 * k;
+
+  // ---- The game
+  painter.save();
+  painter.setOpacity(e);
+  QFont label = Font(false, int(15 * k), 600);
+  label.setLetterSpacing(QFont::AbsoluteSpacing, 3 * k);
+  painter.setFont(label);
+  painter.setPen(WithAlpha(TEXT, 0.62));
+  painter.drawText(QRectF(cross_x - 40 * k, 62 * k, 700 * k, 26 * k), Qt::AlignVCenter,
+                   tr("JEU EN PAUSE"));
+  const QFont title = Font(true, int(38 * k), 700);
+  painter.setFont(title);
+  painter.setPen(TEXT);
+  QString name = m_running_entry.title.isEmpty() ? tr("Jeu en cours") : m_running_entry.title;
+  if (m_running_entry.discs.size() > 1)
+    name += QStringLiteral("  ·  ") +
+            tr("Disque %1 / %2").arg(m_disc + 1).arg(m_running_entry.discs.size());
+  painter.drawText(QRectF(cross_x - 40 * k, 92 * k, W * 0.5, 56 * k), Qt::AlignVCenter,
+                   QFontMetricsF(title).elidedText(name, Qt::ElideRight, W * 0.5));
+  painter.fillRect(QRectF(cross_x - 40 * k, 166 * k, W * 0.44, std::max<qreal>(1, k)),
+                   WithAlpha(TEXT, 0.22));
+  painter.restore();
+
+  // ---- The column
+  const qreal sel_y = 452 * k;
+  const auto item_y = [&](qreal d) {
+    if (d >= 0)
+      return d <= 1 ? sel_y + d * 112 * k : sel_y + 112 * k + (d - 1) * 78 * k;
+    const qreal a = -d;
+    return a <= 1 ? sel_y - a * 112 * k : sel_y - 112 * k - (a - 1) * 78 * k;
+  };
+  for (int i = 0; i < n; ++i)
+  {
+    QString text, sub;
+    int glyph = G_PLAY;
+    switch (items[i])
+    {
+    case PAUSE_RESUME:
+      text = tr("Reprendre");
+      sub = tr("Retourner au jeu.");
+      break;
+    case PAUSE_SAVE:
+      glyph = G_SAVE;
+      text = tr("Sauvegarder l'état");
+      sub = tr("Emplacement %1").arg(m_slot);
+      break;
+    case PAUSE_LOAD:
+      glyph = G_LOAD;
+      text = tr("Charger un état");
+      sub = tr("Emplacement %1").arg(m_slot);
+      break;
+    case PAUSE_SETTINGS:
+      glyph = G_GEAR;
+      text = tr("Tous les réglages");
+      break;
+    case PAUSE_QUICK:
+      glyph = G_SLIDERS;
+      text = tr("Réglages rapides");
+      break;
+    case PAUSE_CHEATS:
+      glyph = G_CODE;
+      text = tr("Codes de triche");
+      break;
+    case PAUSE_DISC:
+      glyph = G_DISC;
+      text = tr("Changer de disque (%1 / %2)").arg(m_disc + 1).arg(m_running_entry.discs.size());
+      break;
+    case PAUSE_SCREENSHOT:
+      glyph = G_CAMERA;
+      text = tr("Capture d'écran");
+      break;
+    case PAUSE_QUIT:
+      glyph = G_EXIT;
+      text = tr("Quitter le jeu");
+      break;
+    default:
+      break;
+    }
+    const qreal d = i - m_pause_y;
+    const qreal y = item_y(d);
+    if (y < 190 * k || y > H - 110 * k)
+      continue;
+    const qreal f = std::clamp<qreal>(1 - std::abs(d), 0, 1);
+    qreal alpha = e * (0.52 + 0.48 * f);
+    alpha *= std::clamp<qreal>((y - 190 * k) / (70 * k), 0, 1);
+    alpha *= std::clamp<qreal>((H - 110 * k - y) / (90 * k), 0, 1);
+    const qreal ie = EaseOut((m_overlay_t - i * 0.04) / 0.7);
+    painter.save();
+    painter.setOpacity(alpha * ie);
+    painter.translate(-(1 - ie) * 40 * k, 0);
+    const QColor fg = items[i] == PAUSE_QUIT && f < 0.5 ? DANGER : TEXT;
+    const qreal g = (34 + 26 * f) * k;
+    if (f > 0.01)
+    {
+      QRadialGradient halo(QPointF(cross_x, y), g * 1.5);
+      halo.setColorAt(0, WithAlpha(TEXT, 0.16 * f));
+      halo.setColorAt(1, WithAlpha(TEXT, 0));
+      painter.fillRect(QRectF(cross_x - g * 1.5, y - g * 1.5, g * 3, g * 3), halo);
+    }
+    DrawGlyph(painter, glyph, QRectF(cross_x - g / 2, y - g / 2, g, g), fg, 1.5);
+    const QFont tf = Font(true, int((23 + 11 * f) * k), f > 0.5 ? 700 : 500);
+    painter.setFont(tf);
+    painter.setPen(fg);
+    const bool two = !sub.isEmpty() && f > 0.4;
+    painter.drawText(QRectF(text_x, y - (two ? 42 * k * f + 22 * k * (1 - f) : 22 * k), text_w, 44 * k),
+                     Qt::AlignVCenter, text);
+    if (two)
+    {
+      painter.setFont(Font(false, int(19 * k), 400));
+      painter.setPen(WithAlpha(TEXT, 0.72 * f));
+      painter.drawText(QRectF(text_x, y + 8 * k, text_w, 30 * k), Qt::AlignVCenter, sub);
+    }
+    painter.restore();
+    AddHit(QRectF(cross_x - 50 * k, y - 38 * k, text_w, 76 * k), [this, i] {
+      if (m_pause_index == i)
+      {
+        HandleAction(Action::Accept);
+      }
+      else
+      {
+        m_pause_index = i;
+        m_audio->Play(Sound::Move);
+      }
+    });
+  }
+
+  // ---- The save slot, on the right
+  const int item = items[cur];
+  const bool slot_item = item == PAUSE_SAVE || item == PAUSE_LOAD;
+  m_pause_slot_t += ((slot_item ? 1.0 : 0.0) - m_pause_slot_t) * 0.18;
+  painter.save();
+  painter.setOpacity(e * (0.50 + 0.50 * m_pause_slot_t));
+  const qreal aspect = std::clamp<qreal>(m_game_aspect, 1.2, 1.8);
+  const qreal ph = 400 * k, pw = ph * aspect;
+  const qreal right = W - 96 * k;
+  const QRectF pr(right - pw, 250 * k, pw, ph);
+  const u64 when = State::GetUnixTimeOfSlot(static_cast<u32>(m_slot));
+  {
+    QPainterPath clip;
+    clip.addRoundedRect(pr, 14 * k, 14 * k);
+    painter.save();
+    painter.setClipPath(clip, Qt::IntersectClip);
+    painter.fillRect(pr, WithAlpha(QColor(6, 6, 14), 0.78));
+    if (when != 0 && !m_slot_thumbs[m_slot].isNull())
+    {
+      painter.drawPixmap(pr, m_slot_thumbs[m_slot], QRectF(m_slot_thumbs[m_slot].rect()));
+    }
+    else
+    {
+      painter.setFont(Font(false, int(22 * k), 500));
+      painter.setPen(WithAlpha(TEXT, 0.55));
+      painter.drawText(pr, Qt::AlignCenter, when == 0 ? tr("Libre") : tr("Pas d'aperçu"));
+    }
+    painter.restore();
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(WithAlpha(TEXT, 0.30 + 0.60 * m_pause_slot_t), (1.5 + m_pause_slot_t) * k));
+    painter.drawRoundedRect(pr, 14 * k, 14 * k);
+  }
+  painter.setFont(Font(true, int(26 * k), 700));
+  painter.setPen(TEXT);
+  painter.drawText(QRectF(pr.left(), pr.top() - 58 * k, pw, 40 * k), Qt::AlignVCenter,
+                   tr("Emplacement %1").arg(m_slot));
+  painter.setFont(Font(false, int(19 * k), 400));
+  painter.setPen(WithAlpha(TEXT, 0.72));
+  painter.drawText(QRectF(pr.left(), pr.top() - 58 * k, pw, 40 * k),
+                   Qt::AlignVCenter | Qt::AlignRight,
+                   when == 0 ? tr("Libre") :
+                               QDateTime::fromSecsSinceEpoch(static_cast<qint64>(when))
+                                   .toString(QStringLiteral("dd/MM/yyyy  HH:mm")));
+  // the eight slots under it
+  const qreal gap = 12 * k;
+  const qreal cw = (pw - (SLOT_COUNT - 1) * gap) / SLOT_COUNT;
+  for (int s = 1; s <= SLOT_COUNT; ++s)
+  {
+    const QRectF r(pr.left() + (s - 1) * (cw + gap), pr.bottom() + 22 * k, cw, 54 * k);
+    const bool current = s == m_slot;
+    const bool used = State::GetUnixTimeOfSlot(static_cast<u32>(s)) != 0;
+    painter.setPen(current ? Qt::NoPen : QPen(WithAlpha(TEXT, used ? 0.55 : 0.22), std::max<qreal>(1, 1.5 * k)));
+    painter.setBrush(current ? TEXT : WithAlpha(QColor(6, 6, 14), 0.55));
+    painter.drawRoundedRect(r, 10 * k, 10 * k);
+    painter.setFont(Font(true, int(20 * k), current || used ? 700 : 400));
+    painter.setPen(current ? BG : WithAlpha(TEXT, used ? 1.0 : 0.5));
+    painter.drawText(r, Qt::AlignCenter, QString::number(s));
+    AddHit(r, [this, s] {
+      if (m_slot != s)
+        m_audio->Play(Sound::Move);
+      m_slot = s;
+    });
+  }
+  painter.restore();
+
+  std::vector<std::pair<QString, QString>> left;
+  if (slot_item)
+    left = {{QStringLiteral("D-Pad-L"), QString()}, {QStringLiteral("D-Pad-R"), tr("Emplacement")}};
+  DrawHints(painter, left,
+            {{QStringLiteral("A"), tr("Valider")}, {QStringLiteral("B"), tr("Reprendre")}});
 }
 
 // ================================================================== controller setup
@@ -6031,6 +6326,28 @@ void BigPictureWindow::HandleMemcard(Action action)
     return;
   }
 
+  if (m_xmb && (action == Action::Up || action == Action::Down || action == Action::Left ||
+                action == Action::Right))
+  {
+    // Cross bar: the two cards side by side, the saves of the chosen one below it
+    if (action == Action::Up || action == Action::Down)
+    {
+      const int next = m_mc_index + (action == Action::Down ? 1 : -1);
+      if (next >= 0 && next < count)
+      {
+        m_mc_index = next;
+        m_audio->Play(Sound::Move);
+      }
+    }
+    else if ((action == Action::Right) != (m_mc_card == 1))
+    {
+      m_mc_card = action == Action::Right ? 1 : 0;
+      m_mc_index = 0;
+      m_audio->Play(Sound::Page);
+    }
+    return;
+  }
+
   switch (action)
   {
   case Action::Right:
@@ -6102,8 +6419,245 @@ void BigPictureWindow::HandleMemcard(Action action)
   }
 }
 
+void BigPictureWindow::DrawXmbSidePanel(QPainter& painter, const QString& title,
+                                        const std::vector<QString>& items, int selected,
+                                        int danger, qreal e,
+                                        const std::function<void(int)>& click)
+{
+  // The panel that slides in from the right with what can be done with the chosen line
+  const qreal k = height() / 1080.0;
+  const qreal W = QWidget::width(), H = height();
+  m_hits.clear();
+  painter.fillRect(QRectF(0, 0, W, H), WithAlpha(QColor(4, 4, 10), 0.45 * e));
+  const qreal pw = 500 * k;
+  const QRectF panel(W - pw * e, 0, pw, H);
+  painter.fillRect(panel, WithAlpha(SURFACE_DEEP, 0.97));
+  painter.fillRect(QRectF(panel.left(), 0, std::max<qreal>(1, k), H), LINE);
+  painter.setFont(Font(true, int(26 * k), 700));
+  painter.setPen(TEXT);
+  painter.drawText(QRectF(panel.left() + 36 * k, 170 * k, pw - 72 * k, 110 * k),
+                   Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignBottom, title);
+  for (int i = 0; i < static_cast<int>(items.size()); ++i)
+  {
+    const QRectF r(panel.left() + 24 * k, 310 * k + i * 70 * k, pw - 48 * k, 62 * k);
+    const bool on = i == selected;
+    if (on)
+    {
+      painter.setPen(Qt::NoPen);
+      painter.setBrush(TEXT);
+      painter.drawRoundedRect(r, 14 * k, 14 * k);
+    }
+    painter.setFont(Font(false, int(21 * k), on ? 700 : 500));
+    painter.setPen(on ? BG : (i == danger ? DANGER : TEXT));
+    painter.drawText(r.adjusted(22 * k, 0, 0, 0), Qt::AlignVCenter, items[i]);
+    AddHit(r, [click, i] { click(i); });
+  }
+  if (m_icon_style != 4)
+  {
+    painter.setFont(Font(false, int(17 * k), 400));
+    painter.setPen(TEXT_DIM);
+    DrawIcon(painter, QStringLiteral("A"), QRectF(panel.left() + 30 * k, H - 86 * k, 36 * k, 36 * k));
+    painter.drawText(QRectF(panel.left() + 74 * k, H - 86 * k, 130 * k, 36 * k), Qt::AlignVCenter,
+                     tr("Valider"));
+    DrawIcon(painter, QStringLiteral("B"), QRectF(panel.left() + 210 * k, H - 86 * k, 36 * k, 36 * k));
+    painter.drawText(QRectF(panel.left() + 254 * k, H - 86 * k, 160 * k, 36 * k), Qt::AlignVCenter,
+                     tr("Fermer"));
+  }
+}
+
+void BigPictureWindow::DrawMemcardsXmb(QPainter& painter)
+{
+  const qreal k = height() / 1080.0;
+  const qreal W = width(), H = height();
+  const CardView& view = m_cards[m_mc_card];
+  const int count = view.card ? static_cast<int>(view.saves.size()) : 0;
+  const int cur = std::clamp(m_mc_index, 0, std::max(0, count - 1));
+  m_mc_x += (m_mc_card - m_mc_x) * 0.22;
+  if (std::abs(m_mc_card - m_mc_x) < 0.002)
+    m_mc_x = m_mc_card;
+  m_mc_y += (cur - m_mc_y) * 0.26;
+  if (std::abs(cur - m_mc_y) < 0.002)
+    m_mc_y = cur;
+
+  const qreal bar_y = 236 * k, cross_x = 430 * k, step_x = 200 * k;
+
+  QFont label = Font(false, int(15 * k), 600);
+  label.setLetterSpacing(QFont::AbsoluteSpacing, 3 * k);
+  painter.setFont(label);
+  painter.setPen(WithAlpha(TEXT, 0.62));
+  painter.drawText(QRectF(80 * k, 52 * k, 900 * k, 26 * k), Qt::AlignVCenter,
+                   tr("CARTES MÉMOIRE GAMECUBE"));
+
+  // ---- The two cards
+  for (int c = 0; c < 2; ++c)
+  {
+    const qreal d = c - m_mc_x;
+    const qreal x = cross_x + d * step_x;
+    const qreal f = std::clamp<qreal>(1 - std::abs(d), 0, 1);
+    const qreal size = (58 + 38 * f) * k;
+    if (f > 0.01)
+    {
+      QRadialGradient halo(QPointF(x, bar_y), size * 1.25);
+      halo.setColorAt(0, WithAlpha(TEXT, 0.16 * f));
+      halo.setColorAt(1, WithAlpha(TEXT, 0));
+      painter.fillRect(QRectF(x - size * 1.3, bar_y - size * 1.3, size * 2.6, size * 2.6), halo);
+    }
+    DrawGlyph(painter, G_CARD, QRectF(x - size / 2, bar_y - size / 2, size, size),
+              WithAlpha(TEXT, 0.42 + 0.58 * f), 1.35);
+    painter.setFont(Font(false, int((16 + 4 * f) * k), 600));
+    painter.setPen(WithAlpha(TEXT, 0.45 + 0.55 * f));
+    painter.drawText(QRectF(x - 150 * k, bar_y + size / 2 + 6 * k, 300 * k, 30 * k), Qt::AlignCenter,
+                     f > 0.5 ? (c == 0 ? tr("Emplacement A") : tr("Emplacement B")) :
+                               (c == 0 ? QStringLiteral("A") : QStringLiteral("B")));
+    AddHit(QRectF(x - step_x / 2, bar_y - 70 * k, step_x, 150 * k), [this, c] {
+      if (c != m_mc_card && !m_mc_actions_open)
+      {
+        m_mc_card = c;
+        m_mc_index = 0;
+        m_audio->Play(Sound::Page);
+      }
+    });
+  }
+  if (view.card)
+  {
+    painter.setFont(Font(false, int(19 * k), 400));
+    painter.setPen(WithAlpha(TEXT, 0.72));
+    painter.drawText(QRectF(cross_x + 2 * step_x - 60 * k, bar_y - 20 * k, 700 * k, 40 * k), Qt::AlignVCenter,
+                     tr("%1 blocs libres").arg(view.free_blocks));
+  }
+
+  // ---- The saves of the chosen card
+  const qreal sel_y = bar_y + 206 * k;
+  const qreal above_y = bar_y - 140 * k;
+  const auto item_y = [&](qreal d) {
+    if (d >= 0)
+      return d <= 1 ? sel_y + d * 128 * k : sel_y + 128 * k + (d - 1) * 86 * k;
+    const qreal a = -d;
+    return a <= 1 ? sel_y + (above_y - sel_y) * a : above_y - (a - 1) * 86 * k;
+  };
+  const qreal fade = std::clamp<qreal>(1 - std::abs(m_mc_card - m_mc_x) * 1.6, 0, 1);
+  const qreal text_x = cross_x + 96 * k;
+  const qreal text_w = W - text_x - 760 * k;
+  if (count == 0)
+  {
+    painter.setOpacity(fade);
+    painter.setFont(Font(true, int(30 * k), 700));
+    painter.setPen(TEXT);
+    painter.drawText(QRectF(cross_x - 48 * k, sel_y - 24 * k, W * 0.7, 48 * k), Qt::AlignVCenter,
+                     view.card ? tr("Aucune sauvegarde") : view.error);
+    painter.setOpacity(1.0);
+  }
+  for (int i = std::max(0, cur - 4); i < std::min(count, cur + 10); ++i)
+  {
+    const SaveIcon& save = view.saves[i];
+    const qreal d = i - m_mc_y;
+    const qreal y = item_y(d);
+    if (y < -90 * k || y > H - 96 * k)
+      continue;
+    const qreal f = std::clamp<qreal>(1 - std::abs(d), 0, 1);
+    qreal alpha = fade * (0.50 + 0.50 * f);
+    if (d < -0.5)
+      alpha *= std::max<qreal>(0.2, 1 - (-d - 0.5) * 0.35);
+    if (y > H - 220 * k)
+      alpha *= std::clamp<qreal>((H - 96 * k - y) / (124 * k), 0, 1);
+    painter.setOpacity(alpha);
+    const qreal sz = (52 + 44 * f) * k;
+    if (!save.frames.empty())
+    {
+      int total = 0;
+      for (int delay : save.delays)
+        total += delay;
+      int tick = f > 0.5 ? static_cast<int>(m_time * 60) % std::max(1, total) : 0;
+      size_t frame = 0;
+      while (frame + 1 < save.frames.size() && tick >= save.delays[frame])
+        tick -= save.delays[frame++];
+      painter.drawPixmap(QRectF(cross_x - sz / 2, y - sz / 2, sz, sz), save.frames[frame],
+                         QRectF(save.frames[frame].rect()));
+    }
+    else
+    {
+      DrawGlyph(painter, G_SAVE, QRectF(cross_x - sz * 0.3, y - sz * 0.3, sz * 0.6, sz * 0.6), TEXT, 1.5);
+    }
+    const QFont tf = Font(true, int((24 + 12 * f) * k), f > 0.5 ? 700 : 500);
+    painter.setFont(tf);
+    painter.setPen(TEXT);
+    const bool two = f > 0.4;
+    painter.drawText(QRectF(text_x, y - (two ? 44 * k * f + 22 * k * (1 - f) : 22 * k), text_w, 44 * k),
+                     Qt::AlignVCenter, QFontMetricsF(tf).elidedText(save.title, Qt::ElideRight, text_w));
+    if (two)
+    {
+      const QFont sf = Font(false, int(19 * k), 400);
+      painter.setFont(sf);
+      painter.setPen(WithAlpha(TEXT_SOFT, f));
+      QString sub = tr("%n bloc(s)", "", save.blocks);
+      if (!save.comment.isEmpty())
+        sub = save.comment + QStringLiteral("  ·  ") + sub;
+      painter.drawText(QRectF(text_x, y + 6 * k, text_w, 30 * k), Qt::AlignVCenter,
+                       QFontMetricsF(sf).elidedText(sub, Qt::ElideRight, text_w));
+    }
+    painter.setOpacity(1.0);
+    AddHit(QRectF(cross_x - 70 * k, y - 44 * k, text_w + 170 * k, 88 * k), [this, i] {
+      if (m_mc_actions_open)
+        return;
+      if (i == m_mc_index)
+      {
+        HandleAction(Action::Accept);
+      }
+      else
+      {
+        m_mc_index = i;
+        m_audio->Play(Sound::Move);
+      }
+    });
+  }
+
+  // ---- The banner of the chosen save, on the right
+  if (count > 0 && !view.saves[cur].banner.isNull())
+  {
+    const SaveIcon& save = view.saves[cur];
+    const qreal bw = 576 * k, bh = 192 * k;
+    const QRectF br(W - 96 * k - bw, bar_y + 130 * k, bw, bh);
+    painter.setOpacity(fade);
+    painter.fillRect(br.adjusted(-10 * k, -10 * k, 10 * k, 10 * k), WithAlpha(QColor(6, 6, 14), 0.55));
+    painter.drawPixmap(br, save.banner, QRectF(save.banner.rect()));
+    painter.setOpacity(1.0);
+  }
+
+  DrawHeader(painter, QString(), QString());
+
+  if (m_mc_actions_open)
+  {
+    m_mc_panel_t = std::min<qreal>(1, m_mc_panel_t + 0.12);
+    const QString other = m_mc_card == 0 ? tr("B") : tr("A");
+    std::vector<QString> items;
+    if (m_mc_confirm_erase)
+      items = {tr("Effacer définitivement"), tr("Annuler")};
+    else
+      items = {tr("Copier vers l'emplacement %1").arg(other),
+               tr("Déplacer vers l'emplacement %1").arg(other), tr("Effacer"), tr("Annuler")};
+    DrawXmbSidePanel(painter,
+                     m_mc_confirm_erase ? tr("Effacer cette sauvegarde ?") :
+                     count > 0          ? view.saves[cur].title :
+                                          tr("Sauvegarde"),
+                     items, m_mc_action, m_mc_confirm_erase ? 0 : 2, EaseOut(m_mc_panel_t),
+                     [this](int i) {
+                       m_mc_action = i;
+                       HandleAction(Action::Accept);
+                     });
+    return;
+  }
+  m_mc_panel_t = 0;
+  DrawHints(painter, {{QStringLiteral("Control_Stick"), tr("Naviguer")}},
+            {{QStringLiteral("A"), tr("Options")}, {QStringLiteral("B"), tr("Retour")}});
+}
+
 void BigPictureWindow::DrawMemcards(QPainter& painter)
 {
+  if (m_xmb)
+  {
+    DrawMemcardsXmb(painter);
+    return;
+  }
   const qreal k = height() / 1080.0;
   constexpr int COLS = 5;
   const qreal top = 120 * k;
@@ -7781,8 +8335,141 @@ void BigPictureWindow::HandleWiiSaves(Action action)
   }
 }
 
+void BigPictureWindow::DrawWiiSavesXmb(QPainter& painter)
+{
+  const qreal k = height() / 1080.0;
+  const qreal W = width(), H = height();
+  const int count = static_cast<int>(m_wii_saves.size());
+  const int cur = std::clamp(m_ws_index, 0, std::max(0, count - 1));
+  m_ws_y += (cur - m_ws_y) * 0.26;
+  if (std::abs(cur - m_ws_y) < 0.002)
+    m_ws_y = cur;
+
+  const qreal bar_y = 236 * k, cross_x = 430 * k;
+  {
+    const qreal size = 96 * k;
+    QRadialGradient halo(QPointF(cross_x, bar_y), size * 1.25);
+    halo.setColorAt(0, WithAlpha(TEXT, 0.16));
+    halo.setColorAt(1, WithAlpha(TEXT, 0));
+    painter.fillRect(QRectF(cross_x - size * 1.3, bar_y - size * 1.3, size * 2.6, size * 2.6), halo);
+    DrawGlyph(painter, G_DISC, QRectF(cross_x - size / 2, bar_y - size / 2, size, size), TEXT, 1.35);
+    painter.setFont(Font(false, int(20 * k), 600));
+    painter.setPen(TEXT);
+    painter.drawText(QRectF(cross_x - 150 * k, bar_y + size / 2 + 6 * k, 300 * k, 30 * k),
+                     Qt::AlignCenter, tr("Sauvegardes Wii"));
+    painter.setFont(Font(false, int(19 * k), 400));
+    painter.setPen(WithAlpha(TEXT, 0.72));
+    if (count > 0)
+      painter.drawText(QRectF(cross_x + 150 * k, bar_y - 20 * k, 700 * k, 40 * k), Qt::AlignVCenter,
+                       count == 1 ? tr("1 sauvegarde") : tr("%1 sauvegardes").arg(count));
+  }
+
+  const qreal sel_y = bar_y + 206 * k;
+  const qreal above_y = bar_y - 140 * k;
+  const auto item_y = [&](qreal d) {
+    if (d >= 0)
+      return d <= 1 ? sel_y + d * 128 * k : sel_y + 128 * k + (d - 1) * 86 * k;
+    const qreal a = -d;
+    return a <= 1 ? sel_y + (above_y - sel_y) * a : above_y - (a - 1) * 86 * k;
+  };
+  const qreal text_x = cross_x + 150 * k;
+  const qreal text_w = W - text_x - 140 * k;
+  if (count == 0)
+  {
+    painter.setFont(Font(true, int(30 * k), 700));
+    painter.setPen(TEXT);
+    painter.drawText(QRectF(cross_x - 48 * k, sel_y - 24 * k, W * 0.7, 48 * k), Qt::AlignVCenter,
+                     tr("Aucune sauvegarde Wii pour l'instant"));
+  }
+  for (int i = std::max(0, cur - 4); i < std::min(count, cur + 10); ++i)
+  {
+    const WiiSaveEntry& entry = m_wii_saves[i];
+    const qreal d = i - m_ws_y;
+    const qreal y = item_y(d);
+    if (y < -90 * k || y > H - 96 * k)
+      continue;
+    const qreal f = std::clamp<qreal>(1 - std::abs(d), 0, 1);
+    qreal alpha = 0.50 + 0.50 * f;
+    if (d < -0.5)
+      alpha *= std::max<qreal>(0.2, 1 - (-d - 0.5) * 0.35);
+    if (y > H - 220 * k)
+      alpha *= std::clamp<qreal>((H - 96 * k - y) / (124 * k), 0, 1);
+    painter.setOpacity(alpha);
+    const qreal bw = (132 + 84 * f) * k, bh = bw / 3;
+    const QRectF br(cross_x - bw / 2, y - bh / 2, bw, bh);
+    if (!entry.banner.isNull())
+      painter.drawPixmap(br, entry.banner, QRectF(entry.banner.rect()));
+    else
+      DrawGlyph(painter, G_SAVE, QRectF(cross_x - bh * 0.4, y - bh * 0.4, bh * 0.8, bh * 0.8), TEXT, 1.5);
+    if (f > 0.4)
+    {
+      painter.setBrush(Qt::NoBrush);
+      painter.setPen(QPen(WithAlpha(TEXT, 0.9 * f), 2.5 * k));
+      painter.drawRoundedRect(br.adjusted(-4 * k, -4 * k, 4 * k, 4 * k), 6 * k, 6 * k);
+    }
+    const QFont tf = Font(true, int((24 + 12 * f) * k), f > 0.5 ? 700 : 500);
+    painter.setFont(tf);
+    painter.setPen(TEXT);
+    const bool two = f > 0.4;
+    painter.drawText(QRectF(text_x, y - (two ? 44 * k * f + 22 * k * (1 - f) : 22 * k), text_w, 44 * k),
+                     Qt::AlignVCenter, QFontMetricsF(tf).elidedText(entry.name, Qt::ElideRight, text_w));
+    if (two)
+    {
+      const QFont sf = Font(false, int(19 * k), 400);
+      painter.setFont(sf);
+      painter.setPen(WithAlpha(TEXT_SOFT, f));
+      QString sub = entry.bytes >= 1024 * 1024 ?
+                        tr("%1 Mo").arg(entry.bytes / (1024.0 * 1024.0), 0, 'f', 1) :
+                        tr("%1 Ko").arg(std::max<qint64>(1, entry.bytes / 1024));
+      if (!entry.description.isEmpty())
+        sub = entry.description + QStringLiteral("  ·  ") + sub;
+      painter.drawText(QRectF(text_x, y + 6 * k, text_w, 30 * k), Qt::AlignVCenter,
+                       QFontMetricsF(sf).elidedText(sub, Qt::ElideRight, text_w));
+    }
+    painter.setOpacity(1.0);
+    AddHit(QRectF(cross_x - 120 * k, y - 44 * k, text_w + 270 * k, 88 * k), [this, i] {
+      if (m_ws_actions)
+        return;
+      if (i == m_ws_index)
+      {
+        HandleAction(Action::Accept);
+      }
+      else
+      {
+        m_ws_index = i;
+        m_audio->Play(Sound::Move);
+      }
+    });
+  }
+
+  if (m_ws_actions && count > 0)
+  {
+    m_ws_panel_t = std::min<qreal>(1, m_ws_panel_t + 0.12);
+    const std::vector<QString> items =
+        m_ws_confirm ? std::vector<QString>{tr("Effacer définitivement"), tr("Annuler")} :
+                       std::vector<QString>{tr("Exporter (Documents)"), tr("Effacer"), tr("Annuler")};
+    DrawXmbSidePanel(painter, m_wii_saves[cur].name, items, m_ws_action, m_ws_confirm ? 0 : 1,
+                     EaseOut(m_ws_panel_t), [this](int i) {
+                       m_ws_action = i;
+                       HandleAction(Action::Accept);
+                     });
+    return;
+  }
+  m_ws_panel_t = 0;
+  if (count == 0)
+    DrawHints(painter, {}, {{QStringLiteral("B"), tr("Retour")}});
+  else
+    DrawHints(painter, {{QStringLiteral("Control_Stick"), tr("Choisir")}},
+              {{QStringLiteral("A"), tr("Options")}, {QStringLiteral("B"), tr("Retour")}});
+}
+
 void BigPictureWindow::DrawWiiSaves(QPainter& painter)
 {
+  if (m_xmb)
+  {
+    DrawWiiSavesXmb(painter);
+    return;
+  }
   const qreal k = height() / 1080.0;
   QFont label = Font(false, int(18 * k), 600);
   label.setLetterSpacing(QFont::AbsoluteSpacing, 1.5 * k);
@@ -9450,6 +10137,63 @@ void BigPictureWindow::DrawGlyph(QPainter& painter, int glyph, const QRectF& rec
     line({{3.8, 7.4}, {12, 12}, {20.2, 7.4}});
     line({{12, 12}, {12, 21.2}});
     break;
+  case G_WINDOW:
+    p.addRoundedRect(QRectF(3, 4.5, 18, 15), 2, 2);
+    line({{3, 9}, {21, 9}});
+    line({{9, 9}, {9, 19.5}});
+    break;
+  case G_SPARK:
+    p.moveTo(10, 3.5);
+    p.cubicTo(10.6, 9, 12, 10.4, 17.5, 11);
+    p.cubicTo(12, 11.6, 10.6, 13, 10, 18.5);
+    p.cubicTo(9.4, 13, 8, 11.6, 2.5, 11);
+    p.cubicTo(8, 10.4, 9.4, 9, 10, 3.5);
+    line({{18, 14.5}, {18, 20.5}});
+    line({{15, 17.5}, {21, 17.5}});
+    break;
+  case G_SOUND:
+    line({{3.5, 9.5}, {7.5, 9.5}, {12.5, 5}, {12.5, 19}, {7.5, 14.5}, {3.5, 14.5}, {3.5, 9.5}});
+    p.moveTo(15.8, 9);
+    p.cubicTo(17.4, 10.6, 17.4, 13.4, 15.8, 15);
+    p.moveTo(18.3, 6.3);
+    p.cubicTo(21.4, 9.4, 21.4, 14.6, 18.3, 17.7);
+    break;
+  case G_CHIP:
+    p.addRoundedRect(QRectF(6.5, 6.5, 11, 11), 1.5, 1.5);
+    p.addRect(QRectF(10, 10, 4, 4));
+    for (const qreal v : {9.5, 14.5})
+    {
+      line({{v, 3.5}, {v, 6.5}});
+      line({{v, 17.5}, {v, 20.5}});
+      line({{3.5, v}, {6.5, v}});
+      line({{17.5, v}, {20.5, v}});
+    }
+    break;
+  case G_WRENCH:
+    p.moveTo(14.2, 9.8);
+    p.lineTo(4.6, 19.4);
+    p.moveTo(19.6, 7.6);
+    p.cubicTo(20.6, 10.4, 18.2, 13.2, 15.2, 12.6);
+    p.cubicTo(12.4, 12, 11, 9, 12.4, 6.4);
+    p.cubicTo(13.2, 4.8, 15, 4, 16.6, 4.4);
+    p.lineTo(14.4, 6.8);
+    p.lineTo(15, 9);
+    p.lineTo(17.2, 9.6);
+    p.lineTo(19.6, 7.6);
+    break;
+  case G_CONSOLE:
+    p.addRoundedRect(QRectF(3.5, 6, 17, 12.5), 2, 2);
+    p.addEllipse(QPointF(12, 12.2), 3.6, 3.6);
+    line({{6.3, 9}, {7.7, 9}});
+    line({{16.3, 15.6}, {17.7, 15.6}});
+    line({{6.5, 18.5}, {6.5, 20}});
+    line({{17.5, 18.5}, {17.5, 20}});
+    break;
+  case G_SYSTEM:
+    p.addEllipse(QPointF(12, 12), 8.6, 8.6);
+    line({{12, 11}, {12, 16.5}});
+    p.addEllipse(QPointF(12, 7.6), 0.5, 0.5);
+    break;
   default:  // G_LINK
     p.addRoundedRect(QRectF(8.5, 2.5, 7, 19), 2.5, 2.5);
     p.addEllipse(QPointF(12, 7.5), 1.6, 1.6);
@@ -9588,6 +10332,8 @@ void BigPictureWindow::DrawRail(QPainter& painter)
       });
     }
   }
+  if (m_icon_style == 4)
+    return;  // no button icons: no help under the sections either
   const qreal hy = height() - 58 * k;
   DrawIcon(painter, QStringLiteral("B"), QRectF(x + 10 * k, hy - 17 * k, 34 * k, 34 * k));
   painter.setFont(Font(false, int(15 * k), 400));
@@ -10729,7 +11475,23 @@ std::vector<BigPictureWindow::XmbItem> BigPictureWindow::XmbItems(int col) const
     for (const auto& cat : m_settings)
     {
       const int n = static_cast<int>(cat.items.size());
-      items.push_back({G_SLIDERS, cat.name, n == 1 ? tr("1 réglage") : tr("%1 réglages").arg(n)});
+      int glyph = G_SLIDERS;
+      const struct
+      {
+        const char* name;
+        int glyph;
+      } known[] = {{"Interface", G_WINDOW},        {"Bibliothèque", G_LIBRARY},
+                   {"Manettes", G_PAD},            {"Manettes Wii", G_LINK},
+                   {"Graphismes", G_MONITOR},      {"Améliorations", G_SPARK},
+                   {"Son", G_SOUND},               {"GameCube et Wii", G_CONSOLE},
+                   {"Système", G_SYSTEM},          {"Avancé", G_CHIP},
+                   {"Hacks graphiques", G_WRENCH}};
+      for (const auto& entry : known)
+      {
+        if (cat.name == tr(entry.name))
+          glyph = entry.glyph;
+      }
+      items.push_back({glyph, cat.name, n == 1 ? tr("1 réglage") : tr("%1 réglages").arg(n)});
     }
     return items;
   }
