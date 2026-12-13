@@ -568,6 +568,8 @@ private:
   qint64 m_home_down_since = -1;
   bool m_slept_in_game = false;
   bool m_wii_icons = false;
+  int m_icon_style = 0;  // 0 GameCube, 1 Wii Classic Controller, 2 Xbox, 3 PlayStation
+  bool DrawFlatIcon(QPainter& painter, int style, const QString& name, const QRectF& rect);
   bool m_swap_menu_buttons = false;
   int m_sleep_fd = -1;  // logind "delay" inhibitor (Linux)
   void TakeSleepInhibitor();
@@ -620,6 +622,13 @@ private:
   void HandleXmb(Action action);
   void DrawXmb(QPainter& painter);
   void DrawXmbBackground(QPainter& painter);
+  // Background computed small and stretched: base colours, slow lights, optional ribbon
+  void DrawBackdrop(QPainter& painter, const QColor& c0, const QColor& c1, const QColor& glow,
+                    qreal strength, bool ribbon);
+  QPixmap RenderScene();
+  // A picture cut to a frame (filling it) with rounded corners, kept ready at its exact size
+  QPixmap FramedShot(const QPixmap& source, const QSizeF& size, qreal radius);
+  QHash<QString, QPixmap> m_framed_cache;
   QString XmbGameSub(const Entry& entry) const;
   int m_rail_index = 0;         // 0-7: sections, 8: classic interface, 9: quit
   void FocusRail();

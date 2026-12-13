@@ -362,6 +362,7 @@ static std::vector<BigPictureSettingCategory> Regroup(std::vector<BigPictureSett
         {"Mode manette", "Trier les jeux"},
         {"Mode manette", "Thème de couleur"},
         {"Mode manette", "Icônes des boutons"},
+        {"Mode manette", "Couleur du fond (barre croisée)"},
         {"Mode manette", "Inverser A/B et X/Y dans les menus"},
         {"Mode manette", "Transitions"},
         {"Mode manette", "Animation de démarrage"},
@@ -560,7 +561,16 @@ std::vector<BigPictureSettingCategory> BuildBigPictureSettings(const BigPictureS
     c.items.push_back(PrefChoice(Tr("Icônes des boutons"),
                                  Tr("Les boutons affichés en bas de l'écran."),
                                  QStringLiteral("bigpicture/icons"),
-                                 {Tr("GameCube"), Tr("Wii (manette classique)")}, 0, {}));
+                                 {Tr("GameCube"), Tr("Wii (manette classique)"),
+                                  QStringLiteral("Xbox"), QStringLiteral("PlayStation")},
+                                 0, {}));
+    c.items.push_back(PrefChoice(
+        Tr("Couleur du fond (barre croisée)"),
+        Tr("Thème : la couleur du thème, teintée par le jeu choisi. Sinon, une couleur fixe."),
+        QStringLiteral("bigpicture/xmb_color"),
+        {Tr("Thème"), Tr("Bleu"), Tr("Turquoise"), Tr("Vert"), Tr("Or"), Tr("Orange"), Tr("Rouge"),
+         Tr("Rose"), Tr("Violet"), Tr("Gris")},
+        0, {}));
     c.items.push_back(PrefToggle(Tr("Mise en veille propre"),
                                  Tr("Avant la veille du PC ou de la console, le jeu est mis en "
                                     "pause et sauvegardé ; au réveil, le menu pause s'ouvre."),

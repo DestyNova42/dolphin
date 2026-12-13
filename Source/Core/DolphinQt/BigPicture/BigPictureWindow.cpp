@@ -23,6 +23,8 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDesktopServices>
+#include <thread>
+
 #include <QDirIterator>
 #include <QFileInfo>
 #include <QFile>
@@ -230,6 +232,39 @@ QLocale UiLocale()
              QLocale(QLocale::English) :
              QLocale();
 }
+
+
+// BIGPICTURE_PROF=1: time spent in named parts of a frame
+struct ProfStage
+{
+  const char* name;
+  QElapsedTimer t;
+  explicit ProfStage(const char* n) : name(n)
+  {
+    if (Enabled())
+      t.start();
+  }
+  static bool Enabled()
+  {
+    static const bool on = qEnvironmentVariableIsSet("BIGPICTURE_PROF");
+    return on;
+  }
+  ~ProfStage()
+  {
+    if (!Enabled())
+      return;
+    static QHash<QString, qint64> sums;
+    static QHash<QString, int> counts;
+    const QString key = QString::fromLatin1(name);
+    sums[key] += t.nsecsElapsed();
+    if (++counts[key] >= 60)
+    {
+      fprintf(stderr, "STAGE %s %.2f ms\n", name, sums[key] / 60 / 1e6);
+      sums[key] = 0;
+      counts[key] = 0;
+    }
+  }
+};
 
 qreal EaseOut(qreal t)
 {
@@ -2368,9 +2403,9 @@ void BigPictureWindow::HandlePause(Action action)
 
 void BigPictureWindow::BeginTransition(int direction)
 {
-  if (m_transition == Prefs::Transition::None || m_frame.isNull() || !isVisible())
+  if (m_transition == Prefs::Transition::None || !isVisible() || m_trans_t < 1)
     return;
-  m_trans_from = m_frame;
+  m_trans_from = RenderScene();  // the screen as it is, before the change
   m_trans_dir = direction;
   m_trans_t = 0;
 }
@@ -2407,6 +2442,7 @@ void BigPictureWindow::Tick()
       m_trans_from = m_frame;
       m_trans_dir = 0;
       m_trans_t = m_frame.isNull() ? 1 : 0;
+      m_frame = {};
       m_audio->StartMusic();
       m_setup_check_timer->start();
     }
@@ -2497,6 +2533,20 @@ QPixmap BigPictureWindow::CoverFor(const Entry& entry, const QSize& size)
   {
     pixmap = pixmap.scaled(size * devicePixelRatioF(), Qt::IgnoreAspectRatio,
                            Qt::SmoothTransformation);
+    // Rounded corners are cut once here: clipping at every frame is slow
+    {
+      QImage rounded(pixmap.size(), QImage::Format_ARGB32_Premultiplied);
+      rounded.fill(Qt::transparent);
+      QPainter rp(&rounded);
+      rp.setRenderHint(QPainter::Antialiasing);
+      const qreal radius = std::min(pixmap.width(), pixmap.height()) * 0.045;
+      QPainterPath path;
+      path.addRoundedRect(QRectF(rounded.rect()), radius, radius);
+      rp.setClipPath(path);
+      rp.drawPixmap(0, 0, pixmap);
+      rp.end();
+      pixmap = QPixmap::fromImage(rounded);
+    }
     pixmap.setDevicePixelRatio(devicePixelRatioF());
   }
   else
@@ -2679,6 +2729,14 @@ QString WiiIconName(const QString& name)
 void BigPictureWindow::DrawIcon(QPainter& painter, const QString& name_in, const QRectF& rect)
 {
   const QString& name = name_in;
+  // Clean drawn icons, in the style chosen in the settings (the testers and the remap keep
+  // the pictures of the real GameCube buttons)
+  if (m_mode != Mode::PadTest && m_mode != Mode::WiiTest && m_mode != Mode::Remap &&
+      m_mode != Mode::Calibrate && m_mode != Mode::Setup &&
+      DrawFlatIcon(painter, m_icon_style, name, rect))
+  {
+    return;
+  }
   // Icon style chosen in the settings (the testers and the remap keep the real buttons)
   if (m_wii_icons && m_mode != Mode::PadTest && m_mode != Mode::WiiTest &&
       m_mode != Mode::Remap && m_mode != Mode::Calibrate && m_mode != Mode::Setup)
@@ -2893,39 +2951,117 @@ void BigPictureWindow::DrawToast(QPainter& painter)
 
 // ================================================================== frame composition
 
-void BigPictureWindow::paintEvent(QPaintEvent*)
+QPixmap BigPictureWindow::FramedShot(const QPixmap& source, const QSizeF& size, qreal radius)
 {
-  m_hits.clear();
-  m_wii_icons = Settings::GetQSettings().value(QStringLiteral("bigpicture/icons"), 0).toInt() == 1;
-  m_swap_menu_buttons =
-      Settings::GetQSettings().value(QStringLiteral("bigpicture/swap_menu_buttons"), false).toBool();
   const qreal dpr = devicePixelRatioF();
-  const QSize px_size = size() * dpr;
-  if (m_frame.size() != px_size)
+  const QSize px(qRound(size.width() * dpr), qRound(size.height() * dpr));
+  if (source.isNull() || px.isEmpty())
+    return {};
+  const QString key = QStringLiteral("%1@%2x%3r%4")
+                          .arg(source.cacheKey())
+                          .arg(px.width())
+                          .arg(px.height())
+                          .arg(qRound(radius * dpr));
+  const auto it = m_framed_cache.constFind(key);
+  if (it != m_framed_cache.constEnd())
+    return *it;
+  QImage out(px, QImage::Format_ARGB32_Premultiplied);
+  out.fill(Qt::transparent);
   {
-    m_frame = QPixmap(px_size);
-    m_frame.setDevicePixelRatio(dpr);
-  }
-  m_frame.fill(Qt::transparent);
-  {
-    QPainter p(&m_frame);
+    QPainter p(&out);
     p.setRenderHint(QPainter::Antialiasing);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
-    p.setRenderHint(QPainter::TextAntialiasing);
-    DrawScene(p);
+    QPainterPath clip;
+    clip.addRoundedRect(QRectF(out.rect()), radius * dpr, radius * dpr);
+    p.setClipPath(clip);
+    const QSizeF fill = QSizeF(source.size()).scaled(QSizeF(px), Qt::KeepAspectRatioByExpanding);
+    p.drawPixmap(QRectF((px.width() - fill.width()) / 2, (px.height() - fill.height()) / 2,
+                        fill.width(), fill.height()),
+                 source, QRectF(source.rect()));
   }
+  QPixmap pixmap = QPixmap::fromImage(out);
+  pixmap.setDevicePixelRatio(dpr);
+  if (m_framed_cache.size() > 24)
+    m_framed_cache.clear();
+  m_framed_cache.insert(key, pixmap);
+  return pixmap;
+}
+
+QPixmap BigPictureWindow::RenderScene()
+{
+  const qreal dpr = devicePixelRatioF();
+  QPixmap frame(size() * dpr);
+  frame.setDevicePixelRatio(dpr);
+  frame.fill(Qt::transparent);
+  QPainter p(&frame);
+  p.setRenderHint(QPainter::Antialiasing);
+  p.setRenderHint(QPainter::SmoothPixmapTransform);
+  p.setRenderHint(QPainter::TextAntialiasing);
+  DrawScene(p);
+  return frame;
+}
+
+void BigPictureWindow::paintEvent(QPaintEvent*)
+{
+  // BIGPICTURE_PROF=1 prints the average time of a frame
+  static const bool s_prof = qEnvironmentVariableIsSet("BIGPICTURE_PROF");
+  QElapsedTimer prof;
+  if (s_prof)
+    prof.start();
+
+  m_hits.clear();
+  m_icon_style =
+      std::clamp(Settings::GetQSettings().value(QStringLiteral("bigpicture/icons"), 0).toInt(), 0, 3);
+  m_wii_icons = m_icon_style == 1;
+  m_swap_menu_buttons =
+      Settings::GetQSettings().value(QStringLiteral("bigpicture/swap_menu_buttons"), false).toBool();
+
+  const bool in_transition = m_trans_t < 1 && !m_trans_from.isNull();
+  const bool fade = m_transition != Prefs::Transition::Slide && m_transition != Prefs::Transition::Zoom;
 
   QPainter painter(this);
   painter.setRenderHint(QPainter::SmoothPixmapTransform);
+  if (!in_transition || fade)
+  {
+    // The usual case: the scene is drawn straight into the window (in 4K, an intermediate
+    // picture would cost two more passes over the whole screen at every frame).
+    if (m_mode == Mode::Pause || m_mode == Mode::Closing)
+    {
+      // Only these let the game show through
+      painter.setCompositionMode(QPainter::CompositionMode_Source);
+      painter.fillRect(rect(), Qt::transparent);
+      painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    }
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setRenderHint(QPainter::TextAntialiasing);
+    painter.save();
+    DrawScene(painter);
+    painter.restore();
+    if (in_transition)
+    {
+      painter.setOpacity(1 - EaseInOut(m_trans_t));
+      painter.drawPixmap(0, 0, m_trans_from);
+    }
+    if (s_prof)
+    {
+      static qint64 sum = 0;
+      static int n = 0;
+      sum += prof.nsecsElapsed();
+      if (++n == 60)
+      {
+        fprintf(stderr, "PROF frame %.2f ms\n", sum / 60 / 1e6);
+        sum = 0;
+        n = 0;
+      }
+    }
+    return;
+  }
+
+  // Slide and zoom move the new screen too: it is drawn apart, then both are composed
+  m_frame = RenderScene();
   painter.setCompositionMode(QPainter::CompositionMode_Source);
   painter.fillRect(rect(), Qt::transparent);
   painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-
-  if (m_trans_t >= 1 || m_trans_from.isNull())
-  {
-    painter.drawPixmap(0, 0, m_frame);
-    return;
-  }
 
   const qreal e = EaseInOut(m_trans_t);
   const qreal w = width();
@@ -2969,6 +3105,7 @@ void BigPictureWindow::paintEvent(QPaintEvent*)
 
 void BigPictureWindow::DrawScene(QPainter& painter)
 {
+  ProfStage ps_scene("scene");
   if (m_mode == Mode::Intro)
   {
     painter.fillRect(rect(), BG);
@@ -2988,7 +3125,7 @@ void BigPictureWindow::DrawScene(QPainter& painter)
     return;
   }
 
-  painter.fillRect(rect(), BG);
+  // (every screen below starts with its background, which covers the whole window)
   if (m_mode == Mode::Setup)
   {
     DrawBackground(painter);
@@ -3304,41 +3441,181 @@ void BigPictureWindow::DrawScene(QPainter& painter)
 
 // ================================================================== background effects
 
-void BigPictureWindow::DrawGlow(QPainter& painter, const QColor& glow, qreal strength)
+void BigPictureWindow::DrawBackdrop(QPainter& painter, const QColor& c0q, const QColor& c1q,
+                                    const QColor& glow, qreal strength, bool ribbon)
 {
-  // Large soft lights, painted small and stretched: smooth, and cheap even in 4K.
-  constexpr int W = 256, H = 144;
-  QImage buf(W, H, QImage::Format_ARGB32_Premultiplied);
-  buf.fill(Qt::transparent);
-  const qreal t = m_time;
-  const struct
+  // The whole background in one small picture, computed in floating point then stretched by
+  // one smooth pass: cheap even in 4K, and no steps in the dark shades (fine noise is added
+  // before rounding to 8 bits).
+  const qreal W = QWidget::width(), H = height();
+  const float t = static_cast<float>(m_time);
+  const int BH = 300;
+  const int BW = std::clamp(static_cast<int>(BH * W / std::max<qreal>(1, H)), 160, 960);
+  const float aspect = static_cast<float>(BW) / BH;
+
+  struct Blob
   {
-    qreal x, y, r, a;
-    QColor c;
-  } blobs[] = {
-      {0.76 + 0.05 * std::sin(t * 0.21), 0.24 + 0.06 * std::cos(t * 0.17), 0.60, 0.30, glow},
-      {0.26 + 0.10 * std::sin(t * 0.13 + 1.0), 0.88 + 0.05 * std::cos(t * 0.19), 0.52, 0.17,
-       Shifted(glow, 0.10)},
-      {0.52 + 0.20 * std::sin(t * 0.09 + 2.0), 0.52 + 0.22 * std::cos(t * 0.11 + 1.0), 0.36, 0.09,
-       Shifted(glow, -0.08)},
+    float x, y, r, a, c[3];
   };
+  const QColor second = Shifted(glow, 0.10), third = Shifted(glow, -0.08);
+  const float st = static_cast<float>(strength);
+  const Blob blobs[] = {
+      {0.76f + 0.05f * std::sin(t * 0.21f), 0.24f + 0.06f * std::cos(t * 0.17f), 0.62f, 0.42f * st,
+       {glow.redF(), glow.greenF(), glow.blueF()}},
+      {0.26f + 0.10f * std::sin(t * 0.13f + 1.0f), 0.90f + 0.05f * std::cos(t * 0.19f), 0.55f,
+       0.26f * st, {second.redF(), second.greenF(), second.blueF()}},
+      {0.52f + 0.20f * std::sin(t * 0.09f + 2.0f), 0.52f + 0.22f * std::cos(t * 0.11f + 1.0f), 0.40f,
+       0.14f * st, {third.redF(), third.greenF(), third.blueF()}},
+  };
+  const float c0[3] = {c0q.redF(), c0q.greenF(), c0q.blueF()};
+  const float c1[3] = {c1q.redF(), c1q.greenF(), c1q.blueF()};
+  const bool flat = c0q == c1q;
+  const float ink[3] = {TEXT.redF(), TEXT.greenF(), TEXT.blueF()};
+
+  // The ribbons: per column, their upper edge and their thickness (in rows of the picture)
+  constexpr int RIBBONS = 2;
+  static std::vector<float> edge[RIBBONS], thick[RIBBONS], fold[RIBBONS];
+  float top_min = 1e9f, bottom_max = -1e9f;
+  if (ribbon)
   {
-    QPainter p(&buf);
-    for (const auto& b : blobs)
+    for (int r = 0; r < RIBBONS; ++r)
     {
-      if (!p.isActive() || !b.c.isValid())
-        continue;
-      QRadialGradient g(QPointF(b.x * W, b.y * H), b.r * W);
-      g.setColorAt(0, WithAlpha(b.c, b.a * strength));
-      g.setColorAt(0.5, WithAlpha(b.c, b.a * strength * 0.36));
-      g.setColorAt(1, WithAlpha(b.c, 0));
-      p.fillRect(buf.rect(), g);
+      edge[r].resize(BW);
+      thick[r].resize(BW);
+      fold[r].resize(BW);
+      const float ph = r * 2.1f;
+      for (int x = 0; x < BW; ++x)
+      {
+        const float u = (x + 0.5f) / BW;
+        const float e = 0.585f + r * 0.035f + 0.085f * std::sin(u * 4.3f + t * 0.24f + ph) +
+                        0.030f * std::sin(u * 9.4f - t * 0.17f + 1.3f + ph);
+        const float w = (r == 0 ? 0.20f : 0.13f) *
+                        (0.30f + 0.70f * (0.5f + 0.5f * std::sin(u * 3.2f - t * 0.15f + 0.7f + ph * 1.7f)));
+        edge[r][x] = e * BH;
+        thick[r][x] = std::max(1.5f, w * BH);
+        fold[r][x] = u * 7.5f + t * 0.31f + ph;
+        top_min = std::min(top_min, edge[r][x] - 3.0f);
+        bottom_max = std::max(bottom_max, edge[r][x] + thick[r][x] + 1.0f);
+      }
     }
   }
+
+  ProfStage* ps_compute = new ProfStage("backdrop-compute");
+  QImage buf(BW, BH, QImage::Format_RGB32);
+  const quint32 frame_seed = 0x9E3779B9u ^ static_cast<quint32>(m_time * 60.0);
+  const auto rows = [&](int y_begin, int y_end) {
+  for (int y = y_begin; y < y_end; ++y)
+  {
+    quint32 seed = frame_seed + static_cast<quint32>(y) * 2654435761u;
+    QRgb* row = reinterpret_cast<QRgb*>(buf.scanLine(y));
+    const float v = (y + 0.5f) / BH;
+    const bool in_band = ribbon && y >= top_min && y <= bottom_max;
+    // The lights that reach this row
+    int active[3], n_active = 0;
+    for (int i = 0; i < 3; ++i)
+    {
+      if (st > 0 && std::abs(v - blobs[i].y) < blobs[i].r * 0.7072f)
+        active[n_active++] = i;
+    }
+    for (int x = 0; x < BW; ++x)
+    {
+      const float u = (x + 0.5f) / BW;
+      float c[3];
+      if (flat)
+      {
+        c[0] = c0[0];
+        c[1] = c0[1];
+        c[2] = c0[2];
+      }
+      else
+      {
+        const float m = (u + v) * 0.5f;
+        c[0] = c0[0] + (c1[0] - c0[0]) * m;
+        c[1] = c0[1] + (c1[1] - c0[1]) * m;
+        c[2] = c0[2] + (c1[2] - c0[2]) * m;
+      }
+      for (int k = 0; k < n_active; ++k)
+      {
+        const Blob& bl = blobs[active[k]];
+        const float dx = (u - bl.x) * aspect, dy = v - bl.y;
+        const float d2 = (dx * dx + dy * dy) / (bl.r * bl.r * 0.5f);
+        if (d2 >= 1.0f)
+          continue;
+        const float w = (1 - d2) * (1 - d2) * bl.a;
+        c[0] += (bl.c[0] - c[0]) * w;
+        c[1] += (bl.c[1] - c[1]) * w;
+        c[2] += (bl.c[2] - c[2]) * w;
+      }
+      if (in_band)
+      {
+        float light = 0;
+        for (int r = RIBBONS - 1; r >= 0; --r)
+        {
+          const float d = y - edge[r][x];
+          if (d < -3.0f || d > thick[r][x] + 1.0f)
+            continue;
+          const float gain = r == 0 ? 1.0f : 0.55f;
+          // bright thread along the upper edge
+          {
+            const float f = 1.0f / (1.0f + d * d * 0.42f);
+            light += gain * 0.30f * f * f;
+          }
+          if (d >= 0)
+          {
+            // the cloth itself: lighter near the edge, with slow folds, fading out below
+            const float sdepth = d / thick[r][x];
+            if (sdepth < 1.0f)
+            {
+              const float body = (1 - sdepth) * (1 - sdepth);
+              // (a cheap sine: a parabola per half period)
+              float ph = (fold[r][x] + sdepth * 5.2f) * 0.31830989f;
+              ph -= 2.0f * std::floor(ph * 0.5f);  // 0..2
+              const float half = ph < 1.0f ? ph : ph - 1.0f;
+              const float sine = 4.0f * half * (1.0f - half) * (ph < 1.0f ? 1.0f : -1.0f);
+              const float folds = 0.5f + 0.5f * sine;
+              light += gain * (0.050f + 0.150f * body + 0.060f * folds * folds * (1 - sdepth));
+            }
+          }
+        }
+        if (light > 0)
+        {
+          light = std::min(light, 0.6f);
+          c[0] += (ink[0] - c[0]) * light;
+          c[1] += (ink[1] - c[1]) * light;
+          c[2] += (ink[2] - c[2]) * light;
+        }
+      }
+      seed = seed * 1664525u + 1013904223u;
+      const float noise = (seed >> 8) * (1.0f / 16777216.0f);
+      const auto q = [noise](float value) {
+        return std::clamp(static_cast<int>(value * 255.0f + noise), 0, 255);
+      };
+      row[x] = qRgb(q(c[0]), q(c[1]), q(c[2]));
+    }
+  }
+  };
+  {
+    // A few threads share the rows
+    const int n = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) - 1, 1, 6);
+    std::vector<std::thread> workers;
+    for (int i = 1; i < n; ++i)
+      workers.emplace_back(rows, BH * i / n, BH * (i + 1) / n);
+    rows(0, BH / n);
+    for (std::thread& w : workers)
+      w.join();
+  }
+  delete ps_compute;
+  ProfStage ps_scale("backdrop-scale");
   painter.save();
   painter.setRenderHint(QPainter::SmoothPixmapTransform);
-  painter.drawImage(QRectF(0, 0, QWidget::width(), height()), buf);
+  painter.setCompositionMode(QPainter::CompositionMode_Source);
+  painter.drawImage(QRectF(0, 0, W, H), buf);
   painter.restore();
+}
+
+void BigPictureWindow::DrawGlow(QPainter& painter, const QColor& glow, qreal strength)
+{
+  DrawBackdrop(painter, BG, BG, glow, strength * 0.72, false);
 }
 
 void BigPictureWindow::DrawBackground(QPainter& painter)
@@ -3354,6 +3631,7 @@ void BigPictureWindow::DrawBackground(QPainter& painter)
   switch (m_effect)
   {
   case Prefs::Effect::None:
+    painter.fillRect(QRectF(0, 0, W, H), BG);
     break;
 
   case Prefs::Effect::Halo:
@@ -9192,6 +9470,7 @@ void BigPictureWindow::DrawPanel(QPainter& painter, const QRectF& rect, qreal ra
 
 void BigPictureWindow::DrawRail(QPainter& painter)
 {
+  ProfStage ps("rail");
   const qreal k = height() / 1080.0;
   const qreal w = RailW();
   painter.fillRect(QRectF(0, 0, w, height()), WithAlpha(SURFACE_DEEP, 0.93));
@@ -9319,6 +9598,7 @@ void BigPictureWindow::DrawRail(QPainter& painter)
 
 void BigPictureWindow::DrawHeader(QPainter& painter, const QString& title, const QString& sub)
 {
+  ProfStage ps("header");
   const qreal k = height() / 1080.0;
   const qreal cy = 64 * k;
   const QFont title_font = Font(true, int(32 * k), 700);
@@ -9359,16 +9639,19 @@ void BigPictureWindow::DrawCover(QPainter& painter, const Entry& e, const QRectF
   }
   QPainterPath clip;
   clip.addRoundedRect(r, 12 * k, 12 * k);
-  painter.setOpacity(0.86 + 0.14 * f);
-  const QPixmap cover = CoverFor(e, QSize(int(rect.width() * 1.05), int(rect.height() * 1.05)));
+  const QPixmap cover = CoverFor(e, QSize(qRound(rect.width()), qRound(rect.height())));
   painter.save();
-  painter.setClipPath(clip, Qt::IntersectClip);
   if (!cover.isNull())
   {
-    painter.drawPixmap(r, cover, QRectF(cover.rect()));
+    // At rest the picture has exactly its size on screen: copied, not rescaled
+    if (f < 0.004)
+      painter.drawPixmap(QPointF(qRound(r.left()), qRound(r.top())), cover);
+    else
+      painter.drawPixmap(r, cover, QRectF(cover.rect()));
   }
   else
   {
+    painter.setClipPath(clip, Qt::IntersectClip);
     // No cover: a card in the game's own colour, with its banner and its name
     QColor base = AmbientFor(e);
     if (!base.isValid() || base == SURFACE)
@@ -9480,6 +9763,7 @@ void BigPictureWindow::DrawHome(QPainter& painter)
                           (m_home_all ? tr("On joue à quoi ?") : tr("On reprend ?")),
              QString());
 
+  ProfStage* ps_hero = new ProfStage("home-hero");
   // ---- The selected game, in large
   const QRectF panel(x0, 116 * k, x1 - x0, 428 * k);
   DrawPanel(painter, panel, 28 * k);
@@ -9499,11 +9783,9 @@ void BigPictureWindow::DrawHome(QPainter& painter)
     const QPixmap& shot = resume ? ResumeShot(*sel) : QPixmap();
     if (resume && !shot.isNull())
     {
-      // The picture of the saved moment, filling the frame
-      const QSizeF ss = QSizeF(shot.size()).scaled(img.size(), Qt::KeepAspectRatioByExpanding);
-      painter.drawPixmap(QRectF(img.center().x() - ss.width() / 2, img.center().y() - ss.height() / 2,
-                                ss.width(), ss.height()),
-                         shot, QRectF(shot.rect()));
+      // The picture of the saved moment, filling the frame (prepared once at this size)
+      painter.drawPixmap(QPointF(qRound(img.left()), qRound(img.top())),
+                         FramedShot(shot, img.size(), 18 * k));
     }
     else
     {
@@ -9661,6 +9943,8 @@ void BigPictureWindow::DrawHome(QPainter& painter)
   }
   painter.restore();
 
+  delete ps_hero;
+  ProfStage ps_row("home-row+hints");
   // ---- The row of games
   const qreal label_y = panel.bottom() + 30 * k;
   const int home_sort =
@@ -10748,122 +11032,51 @@ void BigPictureWindow::DrawXmbBackground(QPainter& painter)
   const qreal k = height() / 1080.0;
   const qreal W = QWidget::width(), H = height();
   const qreal t = m_time;
-  const QColor glow = m_ambient.isValid() && !m_xmb_settings ? m_ambient : ACCENT;
 
-  // A deep colour, lighter towards the bottom right, with slow lights. It is computed small,
-  // with 16 bits per colour, then stretched: no visible steps in the dark shades.
+  // The colour: the theme's (tinted by the game), or one chosen in the settings
+  static const QColor fixed[] = {QColor(28, 92, 214),  QColor(18, 150, 172), QColor(38, 150, 84),
+                                 QColor(206, 158, 36), QColor(226, 112, 30), QColor(206, 44, 52),
+                                 QColor(216, 70, 146), QColor(132, 72, 208), QColor(128, 134, 152)};
+  const int choice = std::clamp(
+      Settings::GetQSettings().value(QStringLiteral("bigpicture/xmb_color"), 0).toInt(), 0,
+      static_cast<int>(std::size(fixed)));
+  const auto mix = [](const QColor& a, const QColor& b, float f) {
+    return QColor::fromRgbF(a.redF() + (b.redF() - a.redF()) * f,
+                            a.greenF() + (b.greenF() - a.greenF()) * f,
+                            a.blueF() + (b.blueF() - a.blueF()) * f);
+  };
+  QColor c0, c1, glow;
+  if (choice == 0)
   {
-    constexpr int BW = 384, BH = 216;
-    const bool lights = m_effect != Prefs::Effect::None;
-    struct Blob
-    {
-      float x, y, r, a, cr, cg, cb;
-    };
-    const QColor second = Shifted(glow, 0.10), third = Shifted(glow, -0.08);
-    const Blob blobs[] = {
-        {float(0.76 + 0.05 * std::sin(t * 0.21)), float(0.24 + 0.06 * std::cos(t * 0.17)), 0.62f,
-         0.42f, glow.redF(), glow.greenF(), glow.blueF()},
-        {float(0.26 + 0.10 * std::sin(t * 0.13 + 1.0)), float(0.90 + 0.05 * std::cos(t * 0.19)), 0.55f,
-         0.26f, second.redF(), second.greenF(), second.blueF()},
-        {float(0.52 + 0.20 * std::sin(t * 0.09 + 2.0)), float(0.52 + 0.22 * std::cos(t * 0.11 + 1.0)),
-         0.40f, 0.14f, third.redF(), third.greenF(), third.blueF()},
-    };
-    const float c0[3] = {BG.redF(), BG.greenF(), BG.blueF()};
-    const float c1[3] = {BG.redF() * 0.60f + glow.redF() * 0.40f,
-                         BG.greenF() * 0.60f + glow.greenF() * 0.40f,
-                         BG.blueF() * 0.60f + glow.blueF() * 0.40f};
-    const float aspect = static_cast<float>(W / H);
-    QImage buf(BW, BH, QImage::Format_RGBX64);
-    for (int y = 0; y < BH; ++y)
-    {
-      QRgba64* row = reinterpret_cast<QRgba64*>(buf.scanLine(y));
-      const float v = (y + 0.5f) / BH;
-      for (int x = 0; x < BW; ++x)
-      {
-        const float u = (x + 0.5f) / BW;
-        const float m = std::clamp((u + v) * 0.5f, 0.0f, 1.0f);
-        float c[3] = {c0[0] + (c1[0] - c0[0]) * m, c0[1] + (c1[1] - c0[1]) * m,
-                      c0[2] + (c1[2] - c0[2]) * m};
-        if (lights)
-        {
-          for (const Blob& bl : blobs)
-          {
-            const float dx = (u - bl.x) * aspect, dy = v - bl.y;
-            const float d2 = (dx * dx + dy * dy) / (bl.r * bl.r * aspect * aspect * 0.5f);
-            if (d2 >= 1.0f)
-              continue;
-            const float w = (1 - d2) * (1 - d2) * bl.a;
-            c[0] += (bl.cr - c[0]) * w;
-            c[1] += (bl.cg - c[1]) * w;
-            c[2] += (bl.cb - c[2]) * w;
-          }
-        }
-        const auto q = [](float value) {
-          return static_cast<quint16>(std::clamp(value, 0.0f, 1.0f) * 65535.0f);
-        };
-        row[x] = qRgba64(q(c[0]), q(c[1]), q(c[2]), 65535);
-      }
-    }
-    painter.save();
-    painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    painter.drawImage(QRectF(0, 0, W, H), buf);
-    painter.restore();
+    glow = m_ambient.isValid() && !m_xmb_settings ? m_ambient : ACCENT;
+    c0 = BG;
+    c1 = mix(BG, glow, 0.40f);
   }
-  if (m_effect == Prefs::Effect::None)
+  else
+  {
+    const QColor base = fixed[choice - 1];
+    const bool light_theme = BG.lightnessF() > 0.5f;
+    c0 = light_theme ? mix(QColor(255, 255, 255), base, 0.30f) : mix(QColor(4, 5, 10), base, 0.30f);
+    c1 = light_theme ? mix(QColor(255, 255, 255), base, 0.62f) : mix(QColor(8, 9, 16), base, 0.92f);
+    glow = light_theme ? base : base.lighter(135);
+  }
+  const bool lively = m_effect != Prefs::Effect::None;
+  DrawBackdrop(painter, c0, c1, glow, lively ? 1.0 : 0.0, lively);
+  if (!lively)
     return;
 
-  // The wave: a sheet of fine lines flowing across the screen
+  // Sparks drifting over the ribbon
   painter.save();
-  constexpr int LINES = 22;
-  constexpr int STEPS = 72;
-  const QColor line_colour = TEXT;
-  const auto wave_y = [&](qreal x, int j) {
-    const qreal u = x / W;
-    const qreal spread = 0.55 + 0.45 * std::sin(u * 3.1 + t * 0.17 + 0.6);
-    return H * 0.60 + std::sin(u * 4.2 + t * 0.26 + j * 0.035) * 86 * k +
-           std::sin(u * 9.1 - t * 0.19 + 1.3 + j * 0.02) * 30 * k + j * 9.0 * k * spread;
-  };
-  QPolygonF top, bottom;
-  for (int j = 0; j < LINES; ++j)
-  {
-    QPainterPath path;
-    for (int i = 0; i <= STEPS; ++i)
-    {
-      const qreal x = W * i / STEPS;
-      const qreal y = wave_y(x, j);
-      if (i == 0)
-        path.moveTo(x, y);
-      else
-        path.lineTo(x, y);
-      if (j == 0)
-        top << QPointF(x, y);
-      if (j == LINES - 1)
-        bottom.prepend(QPointF(x, y));
-    }
-    const qreal a = j == 0 ? 0.42 : 0.05 + 0.07 * (1.0 - static_cast<qreal>(j) / LINES);
-    painter.setPen(QPen(WithAlpha(line_colour, a), (j == 0 ? 1.8 : 1.1) * k));
-    painter.setBrush(Qt::NoBrush);
-    painter.drawPath(path);
-  }
-  {
-    QPainterPath sheet;
-    sheet.addPolygon(top + bottom);
-    sheet.closeSubpath();
-    QLinearGradient g(0, H * 0.5, 0, H * 0.95);
-    g.setColorAt(0, WithAlpha(line_colour, 0.13));
-    g.setColorAt(1, WithAlpha(line_colour, 0.0));
-    painter.fillPath(sheet, g);
-  }
-  // Sparks riding the wave
   painter.setPen(Qt::NoPen);
-  for (int i = 0; i < 46; ++i)
+  for (int i = 0; i < 40; ++i)
   {
-    const qreal x = std::fmod(Hash01(i, 2) + t * (0.004 + Hash01(i, 3) * 0.012), 1.0) * W;
-    const qreal y = wave_y(x, static_cast<int>(Hash01(i, 4) * LINES)) - Hash01(i, 5) * 26 * k;
+    const qreal u = std::fmod(Hash01(i, 2) + t * (0.004 + Hash01(i, 3) * 0.012), 1.0);
+    const qreal e = 0.585 + 0.085 * std::sin(u * 4.3 + t * 0.24) + 0.030 * std::sin(u * 9.4 - t * 0.17 + 1.3);
+    const qreal y = (e + (Hash01(i, 4) - 0.25) * 0.16) * H;
     const qreal tw = 0.5 + 0.5 * std::sin(t * (1.2 + Hash01(i, 6) * 2.4) + i);
-    painter.setBrush(WithAlpha(line_colour, 0.10 + 0.55 * tw * tw));
+    painter.setBrush(WithAlpha(TEXT, 0.10 + 0.55 * tw * tw));
     const qreal r = (1.0 + Hash01(i, 7) * 1.8) * k;
-    painter.drawEllipse(QPointF(x, y), r, r);
+    painter.drawEllipse(QPointF(u * W, y), r, r);
   }
   painter.restore();
 }
@@ -10986,17 +11199,16 @@ void BigPictureWindow::DrawXmb(QPainter& painter)
       const qreal iw = ih * 0.714;
       const QRectF cr(cross_x - iw / 2, y - ih / 2, iw, ih);
       const QPixmap cover = CoverFor(e, cover_size);
-      QPainterPath clip;
-      clip.addRoundedRect(cr, 6 * k, 6 * k);
       painter.save();
-      painter.setClipPath(clip, Qt::IntersectClip);
       if (!cover.isNull())
       {
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
         painter.drawPixmap(cr, cover, QRectF(cover.rect()));
       }
       else
       {
+        QPainterPath clip;
+        clip.addRoundedRect(cr, 6 * k, 6 * k);
+        painter.setClipPath(clip, Qt::IntersectClip);
         QColor c = AmbientFor(e);
         if (!c.isValid() || c == SURFACE)
           c = RAISED;
@@ -11092,15 +11304,11 @@ void BigPictureWindow::DrawXmb(QPainter& painter)
       const qreal aspect = std::clamp<qreal>(ResumeAspect(*sel), 1.2, 1.8);
       const qreal sh = 430 * k, sw = sh * aspect;
       const QRectF sr(right - sw, top, sw, sh);
-      QPainterPath clip;
-      clip.addRoundedRect(sr, 16 * k, 16 * k);
-      painter.save();
-      painter.setClipPath(clip, Qt::IntersectClip);
-      painter.setRenderHint(QPainter::SmoothPixmapTransform);
-      painter.drawPixmap(sr, shot, QRectF(shot.rect()));
-      painter.fillRect(QRectF(sr.left(), sr.bottom() - 44 * k, sw, 44 * k),
-                       WithAlpha(QColor(8, 7, 18), 0.82));
-      painter.restore();
+      painter.drawPixmap(QPointF(qRound(sr.left()), qRound(sr.top())),
+                         FramedShot(shot, sr.size(), 16 * k));
+      QPainterPath strip;
+      strip.addRoundedRect(QRectF(sr.left(), sr.bottom() - 44 * k, sw, 44 * k), 12 * k, 12 * k);
+      painter.fillPath(strip, WithAlpha(QColor(8, 7, 18), 0.82));
       painter.setBrush(Qt::NoBrush);
       painter.setPen(QPen(WithAlpha(TEXT, 0.35), std::max<qreal>(1, 1.5 * k)));
       painter.drawRoundedRect(sr, 16 * k, 16 * k);
@@ -11195,4 +11403,392 @@ void BigPictureWindow::DrawXmb(QPainter& painter)
     right_hints.push_back({QStringLiteral("Start-Pause"), tr("Menu")});
     DrawHints(painter, {{QStringLiteral("Control_Stick"), tr("Naviguer")}}, right_hints);
   }
+}
+
+// ================================================================== drawn button icons
+
+bool BigPictureWindow::DrawFlatIcon(QPainter& painter, int style, const QString& name,
+                                    const QRectF& rect)
+{
+  enum Kind
+  {
+    K_A,
+    K_B,
+    K_X,
+    K_Y,
+    K_Z,
+    K_L,
+    K_R,
+    K_START,
+    K_LS,
+    K_RS,
+    K_DPAD,
+  };
+  Kind kind;
+  QString dir;
+  const auto with_dir = [&](const QString& base) {
+    if (name.size() > base.size() + 1)
+      dir = name.mid(base.size() + 1);
+  };
+  if (name == QStringLiteral("A"))
+    kind = K_A;
+  else if (name == QStringLiteral("B"))
+    kind = K_B;
+  else if (name == QStringLiteral("X"))
+    kind = K_X;
+  else if (name == QStringLiteral("Y"))
+    kind = K_Y;
+  else if (name == QStringLiteral("Z") || name.startsWith(QStringLiteral("Z-")))
+    kind = K_Z;
+  else if (name == QStringLiteral("L") || name.startsWith(QStringLiteral("L-")))
+    kind = K_L;
+  else if (name == QStringLiteral("R") || name.startsWith(QStringLiteral("R-")))
+    kind = K_R;
+  else if (name == QStringLiteral("Start-Pause"))
+    kind = K_START;
+  else if (name.startsWith(QStringLiteral("Control_Stick")))
+  {
+    kind = K_LS;
+    with_dir(QStringLiteral("Control_Stick"));
+  }
+  else if (name.startsWith(QStringLiteral("C-Stick")))
+  {
+    kind = K_RS;
+    with_dir(QStringLiteral("C-Stick"));
+  }
+  else if (name.startsWith(QStringLiteral("D-Pad")))
+  {
+    kind = K_DPAD;
+    with_dir(QStringLiteral("D-Pad"));
+  }
+  else
+    return false;
+  if (dir.size() > 2 || dir.contains(QRegularExpression(QStringLiteral("[^UDLR]"))))
+    dir.clear();
+
+  const qreal s = std::min(rect.width(), rect.height()) / 2;  // the icon lives in [-1, 1]
+  const QPointF c = rect.center();
+  const auto at = [&](qreal x, qreal y) { return QPointF(c.x() + x * s, c.y() + y * s); };
+  const QColor white(250, 250, 252), ink(34, 36, 46);
+  const QColor grey(186, 189, 202), dark(38, 40, 48), darker(26, 27, 33);
+  const QColor rim = WithAlpha(TEXT, 0.34);
+  const qreal thin = std::max<qreal>(1.0, s * 0.06);
+
+  painter.save();
+  painter.setRenderHint(QPainter::Antialiasing);
+  const auto label = [&](const QString& text, qreal size, const QColor& colour, qreal ox = 0,
+                         qreal oy = 0) {
+    painter.setFont(Font(true, std::max(6, static_cast<int>(size * s)), 700));
+    painter.setPen(colour);
+    painter.drawText(QRectF(c.x() + (ox - 2) * s, c.y() + (oy - 2) * s, 4 * s, 4 * s),
+                     Qt::AlignCenter, text);
+  };
+  const auto disc = [&](qreal r, const QColor& fill, bool outlined, qreal ox = 0, qreal oy = 0) {
+    painter.setPen(outlined ? QPen(rim, thin) : QPen(Qt::NoPen));
+    painter.setBrush(fill);
+    painter.drawEllipse(at(ox, oy), r * s, r * s);
+  };
+  // A rounded box whose four corners may differ (triggers and shoulder buttons)
+  const auto box = [&](qreal hw, qreal hh, qreal tl, qreal tr, qreal br, qreal bl, const QColor& fill,
+                       bool outlined) {
+    QPainterPath p;
+    const QRectF r(c.x() - hw * s, c.y() - hh * s, 2 * hw * s, 2 * hh * s);
+    p.moveTo(r.left() + tl * s, r.top());
+    p.lineTo(r.right() - tr * s, r.top());
+    p.quadTo(r.topRight(), QPointF(r.right(), r.top() + tr * s));
+    p.lineTo(r.right(), r.bottom() - br * s);
+    p.quadTo(r.bottomRight(), QPointF(r.right() - br * s, r.bottom()));
+    p.lineTo(r.left() + bl * s, r.bottom());
+    p.quadTo(r.bottomLeft(), QPointF(r.left(), r.bottom() - bl * s));
+    p.lineTo(r.left(), r.top() + tl * s);
+    p.quadTo(r.topLeft(), QPointF(r.left() + tl * s, r.top()));
+    painter.setPen(outlined ? QPen(rim, thin) : QPen(Qt::NoPen));
+    painter.setBrush(fill);
+    painter.drawPath(p);
+  };
+  // Small arrows for the directions a stick is used in
+  const auto arrows = [&](qreal dist, const QColor& colour) {
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(colour);
+    for (const QChar ch : dir)
+    {
+      const QPointF v = ch == QLatin1Char('U') ? QPointF(0, -1) :
+                        ch == QLatin1Char('D') ? QPointF(0, 1) :
+                        ch == QLatin1Char('L') ? QPointF(-1, 0) :
+                                                 QPointF(1, 0);
+      const QPointF n(-v.y(), v.x());
+      const QPointF tip = c + v * ((dist + 0.20) * s);
+      const QPointF base = c + v * (dist * s);
+      painter.drawPolygon(QPolygonF({tip, base + n * (0.20 * s), base - n * (0.20 * s)}));
+    }
+  };
+  const auto cross = [&](const QColor& fill, const QColor& lit, bool outlined, bool split) {
+    const qreal arm = 0.30, len = 0.92, gap = split ? 0.20 : 0.0;
+    QPainterPath p;
+    p.setFillRule(Qt::WindingFill);
+    const qreal rad = 0.10 * s;
+    const QRectF up(c.x() - arm * s, c.y() - len * s, 2 * arm * s, (len - gap + (split ? 0 : arm)) * s);
+    const QRectF down(c.x() - arm * s, c.y() + (gap - (split ? 0 : arm)) * s, 2 * arm * s,
+                      (len - gap + (split ? 0 : arm)) * s);
+    const QRectF left(c.x() - len * s, c.y() - arm * s, (len - gap + (split ? 0 : arm)) * s, 2 * arm * s);
+    const QRectF right(c.x() + (gap - (split ? 0 : arm)) * s, c.y() - arm * s,
+                       (len - gap + (split ? 0 : arm)) * s, 2 * arm * s);
+    for (const QRectF& r : {up, down, left, right})
+      p.addRoundedRect(r, rad, rad);
+    painter.setPen(outlined ? QPen(rim, thin) : QPen(Qt::NoPen));
+    painter.setBrush(fill);
+    painter.drawPath(split ? p : p.simplified());
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(lit);
+    for (const QChar ch : dir)
+    {
+      QRectF r = ch == QLatin1Char('U') ? up : ch == QLatin1Char('D') ? down : ch == QLatin1Char('L') ? left : right;
+      // the tip of the arm
+      if (ch == QLatin1Char('U'))
+        r.setBottom(c.y() - (arm + 0.04) * s);
+      else if (ch == QLatin1Char('D'))
+        r.setTop(c.y() + (arm + 0.04) * s);
+      else if (ch == QLatin1Char('L'))
+        r.setRight(c.x() - (arm + 0.04) * s);
+      else
+        r.setLeft(c.x() + (arm + 0.04) * s);
+      painter.drawRoundedRect(r.adjusted(0.07 * s, 0.07 * s, -0.07 * s, -0.07 * s), rad, rad);
+    }
+  };
+  const auto stick = [&](const QColor& cap, const QString& letter, const QColor& letter_colour,
+                         bool gate, qreal cap_r) {
+    if (gate)
+    {
+      // the eight-sided gate of the GameCube sticks
+      QPolygonF oct;
+      for (int i = 0; i < 8; ++i)
+      {
+        const qreal a = (i + 0.5) * std::numbers::pi / 4;
+        oct << at(std::cos(a) * 0.96, std::sin(a) * 0.96);
+      }
+      painter.setPen(QPen(rim, thin * 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+      painter.setBrush(WithAlpha(TEXT, 0.08));
+      painter.drawPolygon(oct);
+    }
+    disc(cap_r, cap, !gate);
+    painter.setPen(QPen(WithAlpha(QColor(0, 0, 0), 0.22), thin));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawEllipse(c, cap_r * 0.66 * s, cap_r * 0.66 * s);
+    if (!letter.isEmpty())
+      label(letter, cap_r * 0.86, letter_colour);
+    arrows(gate ? 0.72 : 0.80, gate ? white : WithAlpha(TEXT, 0.95));
+  };
+  const auto menu_lines = [&](const QColor& colour) {
+    painter.setPen(QPen(colour, std::max<qreal>(1.2, s * 0.09), Qt::SolidLine, Qt::RoundCap));
+    for (int i = -1; i <= 1; ++i)
+      painter.drawLine(at(-0.26, i * 0.19), at(0.26, i * 0.19));
+  };
+
+  switch (style)
+  {
+  default:  // GameCube: the real shapes, flat
+    switch (kind)
+    {
+    case K_A:
+      disc(0.92, QColor(34, 176, 132), false);
+      label(QStringLiteral("A"), 1.0, white);
+      break;
+    case K_B:
+      disc(0.62, QColor(224, 62, 72), false);
+      label(QStringLiteral("B"), 0.72, white);
+      break;
+    case K_X:
+    case K_Y:
+    {
+      // the two kidney-shaped buttons that wrap around A: X on its right, Y above it
+      painter.setPen(QPen(grey, 0.76 * s, Qt::SolidLine, Qt::RoundCap));
+      painter.setBrush(Qt::NoBrush);
+      const qreal r = 1.55 * s;
+      if (kind == K_X)
+        painter.drawArc(QRectF(c.x() - 2 * r, c.y() - r, 2 * r, 2 * r), -24 * 16, 48 * 16);
+      else
+        painter.drawArc(QRectF(c.x() - r, c.y(), 2 * r, 2 * r), 66 * 16, 48 * 16);
+      label(kind == K_X ? QStringLiteral("X") : QStringLiteral("Y"), 0.62, ink, kind == K_X ? -0.02 : 0,
+            kind == K_X ? 0 : 0.02);
+      break;
+    }
+    case K_Z:
+      box(0.96, 0.38, 0.20, 0.20, 0.20, 0.20, QColor(104, 86, 224), false);
+      label(QStringLiteral("Z"), 0.60, white);
+      break;
+    case K_L:
+      box(0.84, 0.62, 0.62, 0.20, 0.20, 0.20, grey, false);
+      label(QStringLiteral("L"), 0.78, ink);
+      break;
+    case K_R:
+      box(0.84, 0.62, 0.20, 0.62, 0.20, 0.20, grey, false);
+      label(QStringLiteral("R"), 0.78, ink);
+      break;
+    case K_START:
+      disc(0.40, grey, false, 0, 0.34);
+      label(QStringLiteral("START"), 0.36, WithAlpha(TEXT, 0.9), 0, -0.50);
+      break;
+    case K_LS:
+      stick(QColor(206, 208, 218), QString(), ink, true, 0.56);
+      break;
+    case K_RS:
+      stick(QColor(242, 200, 44), QStringLiteral("C"), ink, true, 0.50);
+      break;
+    case K_DPAD:
+      cross(grey, white, false, false);
+      break;
+    }
+    break;
+
+  case 1:  // Wii Classic Controller: clear round buttons, small letters
+    switch (kind)
+    {
+    case K_A:
+    case K_B:
+    case K_X:
+    case K_Y:
+    {
+      static const char* const letters[] = {"a", "b", "x", "y"};
+      disc(0.80, QColor(238, 240, 246), false);
+      painter.setPen(QPen(QColor(150, 154, 170), thin));
+      painter.setBrush(Qt::NoBrush);
+      painter.drawEllipse(c, 0.64 * s, 0.64 * s);
+      label(QString::fromLatin1(letters[kind - K_A]), 0.92, ink, 0, -0.04);
+      break;
+    }
+    case K_Z:  // a shoulder button, like R on the Classic Controller Pro
+      box(0.92, 0.42, 0.20, 0.42, 0.20, 0.20, QColor(238, 240, 246), false);
+      label(QStringLiteral("R"), 0.62, ink);
+      break;
+    case K_L:
+      box(0.92, 0.50, 0.50, 0.20, 0.20, 0.20, QColor(76, 79, 94), true);
+      label(QStringLiteral("ZL"), 0.58, white);
+      break;
+    case K_R:
+      box(0.92, 0.50, 0.20, 0.50, 0.20, 0.20, QColor(76, 79, 94), true);
+      label(QStringLiteral("ZR"), 0.58, white);
+      break;
+    case K_START:
+      disc(0.52, QColor(238, 240, 246), false);
+      label(QStringLiteral("+"), 0.84, ink, 0, -0.03);
+      break;
+    case K_LS:
+      stick(QColor(238, 240, 246), QStringLiteral("L"), ink, false, 0.62);
+      break;
+    case K_RS:
+      stick(QColor(238, 240, 246), QStringLiteral("R"), ink, false, 0.62);
+      break;
+    case K_DPAD:
+      cross(QColor(76, 79, 94), white, true, false);
+      break;
+    }
+    break;
+
+  case 2:  // Xbox: dark buttons, coloured letters
+    switch (kind)
+    {
+    case K_A:
+    case K_B:
+    case K_X:
+    case K_Y:
+    {
+      static const char* const letters[] = {"A", "B", "X", "Y"};
+      static const QColor colours[] = {QColor(118, 204, 66), QColor(240, 78, 66), QColor(66, 146, 244),
+                                       QColor(246, 196, 46)};
+      disc(0.86, darker, true);
+      label(QString::fromLatin1(letters[kind - K_A]), 1.0, colours[kind - K_A]);
+      break;
+    }
+    case K_Z:
+      box(0.96, 0.42, 0.22, 0.42, 0.20, 0.20, dark, true);
+      label(QStringLiteral("RB"), 0.56, white);
+      break;
+    case K_L:
+      box(0.70, 0.80, 0.60, 0.30, 0.22, 0.22, dark, true);
+      label(QStringLiteral("LT"), 0.60, white);
+      break;
+    case K_R:
+      box(0.70, 0.80, 0.30, 0.60, 0.22, 0.22, dark, true);
+      label(QStringLiteral("RT"), 0.60, white);
+      break;
+    case K_START:
+      disc(0.56, darker, true);
+      menu_lines(white);
+      break;
+    case K_LS:
+      stick(darker, QStringLiteral("L"), white, false, 0.66);
+      break;
+    case K_RS:
+      stick(darker, QStringLiteral("R"), white, false, 0.66);
+      break;
+    case K_DPAD:
+      cross(dark, white, true, false);
+      break;
+    }
+    break;
+
+  case 3:  // PlayStation: dark buttons, the four shapes
+    switch (kind)
+    {
+    case K_A:
+    case K_B:
+    case K_X:
+    case K_Y:
+    {
+      disc(0.86, darker, true);
+      const qreal w = std::max<qreal>(1.5, s * 0.13);
+      painter.setBrush(Qt::NoBrush);
+      if (kind == K_A)
+      {
+        painter.setPen(QPen(QColor(124, 164, 246), w, Qt::SolidLine, Qt::RoundCap));
+        painter.drawLine(at(-0.34, -0.34), at(0.34, 0.34));
+        painter.drawLine(at(-0.34, 0.34), at(0.34, -0.34));
+      }
+      else if (kind == K_B)
+      {
+        painter.setPen(QPen(QColor(244, 104, 110), w));
+        painter.drawEllipse(c, 0.42 * s, 0.42 * s);
+      }
+      else if (kind == K_X)
+      {
+        painter.setPen(QPen(QColor(226, 136, 208), w, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.drawRect(QRectF(at(-0.36, -0.36), at(0.36, 0.36)));
+      }
+      else
+      {
+        painter.setPen(QPen(QColor(72, 206, 176), w, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.drawPolygon(QPolygonF({at(0, -0.46), at(0.44, 0.30), at(-0.44, 0.30)}));
+      }
+      break;
+    }
+    case K_Z:
+      box(0.96, 0.42, 0.22, 0.42, 0.20, 0.20, dark, true);
+      label(QStringLiteral("R1"), 0.56, white);
+      break;
+    case K_L:
+      box(0.70, 0.80, 0.60, 0.30, 0.22, 0.22, dark, true);
+      label(QStringLiteral("L2"), 0.60, white);
+      break;
+    case K_R:
+      box(0.70, 0.80, 0.30, 0.60, 0.22, 0.22, dark, true);
+      label(QStringLiteral("R2"), 0.60, white);
+      break;
+    case K_START:
+      box(0.34, 0.60, 0.30, 0.30, 0.30, 0.30, darker, true);
+      menu_lines(white);
+      break;
+    case K_LS:
+      stick(darker, QStringLiteral("L"), white, false, 0.66);
+      break;
+    case K_RS:
+      stick(darker, QStringLiteral("R"), white, false, 0.66);
+      break;
+    case K_DPAD:
+      cross(dark, white, true, true);
+      break;
+    }
+    break;
+  }
+  painter.restore();
+  return true;
 }
